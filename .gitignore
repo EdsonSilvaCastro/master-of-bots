@@ -1,0 +1,7 @@
+.env
+.env.unit-*
+!.env.example
+!.env.unit-*.example
+node_modules/
+dist/
+*.js.map

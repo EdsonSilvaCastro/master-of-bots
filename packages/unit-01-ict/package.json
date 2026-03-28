@@ -1,0 +1,12 @@
+{
+  "name": "@nerv/unit-01-ict",
+  "version": "1.0.0",
+  "private": true,
+  "main": "dist/index.js",
+  "scripts": { "build": "tsc" },
+  "dependencies": { "@nerv/shared": "*" },
+  "devDependencies": {
+    "typescript": "^5.5.0",
+    "@types/node": "^20.14.0"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "nerv-trading",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces",
+    "build:shared": "npm run build -w packages/shared",
+    "build:fvg": "npm run build -w packages/unit-00-fvg",
+    "build:ict": "npm run build -w packages/unit-01-ict",
+    "build:onchain": "npm run build -w packages/unit-02-onchain",
+    "build:dashboard": "npm run build -w packages/dashboard",
+    "clean": "rm -rf packages/*/dist"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
