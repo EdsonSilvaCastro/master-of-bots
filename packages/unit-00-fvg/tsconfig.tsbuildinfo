@@ -1,0 +1,1 @@
+{"root":["./src/index.ts","./src/config/index.ts","./src/database/supabase.ts","./src/exchange/bybitconnector.ts","./src/monitoring/dashboard.ts","./src/monitoring/telegram.ts","./src/strategy/fvgdetector.ts","./src/types/index.ts"],"errors":true,"version":"5.9.3"}
