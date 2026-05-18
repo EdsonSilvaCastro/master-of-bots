@@ -63,7 +63,7 @@ let symbol: string;
 let intervalStr: string;
 let leverage: number;
 let positionSizePct: number;
-let initialBalance = 0;
+let peakBalance = 0;
 
 type InstrumentInfo = { minQty: number; qtyStep: number; tickSize: number };
 let instrument: InstrumentInfo = { minQty: 0.001, qtyStep: 0.001, tickSize: 0.01 };
@@ -84,15 +84,24 @@ function checkRisk(currentBalance: number, tradePnl = 0): { safe: boolean; reaso
   }
   dailyPnl += tradePnl;
 
-  if (initialBalance > 0) {
-    const dailyLossPct = Math.abs(dailyPnl) / initialBalance;
+  // Update peak balance
+  if (currentBalance > peakBalance) peakBalance = currentBalance;
+
+  if (peakBalance > 0) {
+    const dailyLossPct = Math.abs(dailyPnl) / peakBalance;
     if (dailyPnl < 0 && dailyLossPct >= maxDailyLossPct) {
       return { safe: false, reason: `Daily loss limit: ${(dailyLossPct * 100).toFixed(1)}%` };
     }
-    const drawdown = (initialBalance - currentBalance) / initialBalance;
+    const drawdown = (peakBalance - currentBalance) / peakBalance;
     if (drawdown >= killSwitchLossPct) {
-      killed = true;
-      return { safe: false, reason: `KILL SWITCH: ${(drawdown * 100).toFixed(1)}% drawdown` };
+      // Only hard-kill if balance is truly positive (not a demo reset to 0)
+      if (currentBalance > 0) {
+        killed = true;
+        return { safe: false, reason: `KILL SWITCH: ${(drawdown * 100).toFixed(1)}% drawdown` };
+      } else {
+        console.warn(`[Risk] Balance reported as ${currentBalance} — possible demo reset, skipping kill switch`);
+        return { safe: false, reason: 'Balance reported as 0 — possible broker reset, pausing' };
+      }
     }
     if (drawdown >= maxDrawdownPct) {
       return { safe: false, reason: `Max drawdown: ${(drawdown * 100).toFixed(1)}%` };
@@ -117,7 +126,11 @@ function updateMaeMfe(low: number, high: number): void {
 
 async function calcPositionSize(entryPrice: number): Promise<number> {
   const balance = await exchange.getBalance();
-  const riskAmount = balance.available * positionSizePct;
+  // Bybit demo API can return available=0 or NaN — fall back to total equity
+  const usableBalance = (balance.available > 0 && isFinite(balance.available))
+    ? balance.available
+    : balance.total;
+  const riskAmount = usableBalance * positionSizePct;
   const positionValue = riskAmount * leverage;
   let qty = positionValue / entryPrice;
   qty = exchange.roundQty(qty, instrument.qtyStep);
@@ -305,11 +318,11 @@ async function main(): Promise<void> {
   await exchange.setLeverage(symbol, leverage);
   await exchange.setMarginMode(symbol, config.trading.marginMode, leverage);
 
-  // Initial balance
+  // Initial balance — track as peak (updated dynamically each cycle)
   const initBal = await exchange.getBalance();
-  initialBalance = initBal.total;
-  balanceBeforeTrade = initialBalance;
-  console.log(`Balance: ${initialBalance.toFixed(2)} USDT`);
+  peakBalance = initBal.total;
+  balanceBeforeTrade = peakBalance;
+  console.log(`Balance: ${peakBalance.toFixed(2)} USDT`);
 
   // Dashboard
   initDashboard(getSupabaseClient(), handleCommand);
@@ -350,12 +363,29 @@ async function main(): Promise<void> {
           lastPositionSide = position.side;
           lastPositionSize = position.size;
           balanceBeforeTrade = balance.total;
+          const orderPlacedInThisSession = currentOrderId !== null;
           currentOrderId = null;
           positionOpenTime = new Date();
           currentMae = 0;
           currentMfe = 0;
 
           console.log(`Position: ${position.side} ${position.size} @ ${position.entryPrice.toFixed(2)}`);
+
+          // Only send open notification if the order was NOT placed in this session
+          // (i.e. bot restarted and detected a pre-existing position — sendTradeOpened
+          // was already called in placeEntryOrder for the same-session case)
+          if (!orderPlacedInThisSession) {
+            await sendTradeOpened({
+              direction: position.side === 'Buy' ? 'LONG' : 'SHORT',
+              symbol,
+              entryPrice: position.entryPrice,
+              qty: position.size,
+              sl: position.stopLoss ?? 0,
+              tp: position.takeProfit ?? 0,
+              leverage,
+              margin: (position.size * position.entryPrice) / leverage,
+            });
+          }
 
           openTradeId = await logTradeOpen({
             symbol,
