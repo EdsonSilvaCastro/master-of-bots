@@ -5,6 +5,8 @@ export { TelegramNotifier } from './clients/telegram.js';
 // Logging
 export { TradeLogger } from './logging/tradeLogger.js';
 export { HeartbeatReporter } from './logging/heartbeat.js';
+export { SignalAuditor } from './logging/signalAudit.js';
+export type { SignalAuditEvent, SignalAuditorOptions, BotName } from './logging/signalAudit.js';
 
 // Risk
 export { calculatePositionSize } from './risk/positionSizer.js';

@@ -15,6 +15,7 @@ const BaseEnvSchema = z.object({
   TELEGRAM_CHAT_ID: z.string().min(5),
   NODE_ENV: z.enum(['development', 'production']).default('production'),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
+  SIGNAL_AUDIT_ENABLED: z.string().transform(v => v === 'true').default('true'),
 });
 
 // Bot-specific extensions
