@@ -39,11 +39,11 @@ export class SignalAuditor {
   private onError: (err: Error) => void;
 
   constructor(
-    private supabase: SupabaseClient,
+    private supabase: SupabaseClient | null,
     private botName: BotName,
     options: SignalAuditorOptions = {}
   ) {
-    this.enabled = options.enabled !== false;
+    this.enabled = options.enabled !== false && supabase !== null;
     this.batchSize = options.batchSize ?? 50;
     this.flushIntervalMs = options.flushIntervalMs ?? 5000;
     this.onError = options.onError ?? ((err) => console.error('[signal_audit]', err.message));
@@ -81,7 +81,7 @@ export class SignalAuditor {
    * Call manually before shutdown to avoid losing buffered events.
    */
   async flush(): Promise<void> {
-    if (!this.enabled || this.buffer.length === 0) return;
+    if (!this.enabled || this.buffer.length === 0 || !this.supabase) return;
 
     const batch = this.buffer.splice(0, this.buffer.length);
 

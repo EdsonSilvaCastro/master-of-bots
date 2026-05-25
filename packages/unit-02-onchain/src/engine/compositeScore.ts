@@ -4,13 +4,17 @@ import { SIGNAL_WEIGHTS, scoreToSignal } from '../config/signals.js';
 import { SUPPORTED_ASSETS } from '../config/assets.js';
 import { Asset, CompositeScoreResult } from '../types/index.js';
 import { SignalProcessor } from './signalProcessor.js';
+import type { SignalAuditor } from '@nerv/shared';
 
 const log = createModuleLogger('composite-score');
 
 const MIN_FRESH_SIGNALS = 3;
 
 export class CompositeScoreEngine {
-  constructor(private readonly signalProcessor: SignalProcessor) {}
+  constructor(
+    private readonly signalProcessor: SignalProcessor,
+    private readonly auditor?: SignalAuditor,
+  ) {}
 
   /**
    * Calculates the composite score for a single asset.
@@ -68,6 +72,7 @@ export class CompositeScoreEngine {
       });
 
       log.info(`${asset} score: ${score} → ${signal} (${freshSignalCount}/5 fresh)`);
+      this.auditor?.log({ symbol: `${asset}USDT`, stage: 'SCORE_COMPUTED', outcome: 'PASS', metadata: { score, signal, freshSignalCount, isReliable } });
       return result;
     } catch (err) {
       log.error(`calculateScore exception for ${asset}: ${(err as Error).message}`);

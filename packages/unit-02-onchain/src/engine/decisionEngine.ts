@@ -3,11 +3,15 @@ import { ASSET_CONFIGS, SUPPORTED_ASSETS } from '../config/assets.js';
 import { RISK_CONFIG } from '../config/risk.js';
 import { Asset, TradeDecision, CompositeScoreResult } from '../types/index.js';
 import { CompositeScoreEngine } from './compositeScore.js';
+import type { SignalAuditor } from '@nerv/shared';
 
 const log = createModuleLogger('decision-engine');
 
 export class DecisionEngine {
-  constructor(private readonly scoreEngine: CompositeScoreEngine) {}
+  constructor(
+    private readonly scoreEngine: CompositeScoreEngine,
+    private readonly auditor?: SignalAuditor,
+  ) {}
 
   /**
    * Evaluates a pre-calculated score result without re-querying Supabase.
@@ -22,6 +26,7 @@ export class DecisionEngine {
     if (!isReliable) {
       const reason = `Insufficient fresh signals: ${freshSignalCount}/5 available (minimum 3 required)`;
       log.warn(`${asset}: ${reason}`);
+      this.auditor?.log({ symbol: `${asset}USDT`, stage: 'SCORE_THRESHOLD_CHECK', outcome: 'REJECT', rejectionReason: reason, metadata: { freshSignalCount, score } });
       return { asset, action: 'NO_ACTION', signal, score, positionSizePercent: 0, leverage: 0, stopLossPct, takeProfitPct, reason, isReliable: false };
     }
 
@@ -57,6 +62,11 @@ export class DecisionEngine {
     }
 
     log.info(`${asset}: ${action} | signal=${signal} | score=${score} | leverage=${leverage}x`);
+    if (action === 'OPEN_LONG' || action === 'OPEN_SHORT') {
+      this.auditor?.log({ symbol: `${asset}USDT`, stage: 'TRADE_EXECUTED', outcome: 'PASS', metadata: { action, signal, score, leverage, freshSignalCount } });
+    } else {
+      this.auditor?.log({ symbol: `${asset}USDT`, stage: 'SCORE_THRESHOLD_CHECK', outcome: 'PASS', metadata: { action, signal, score, freshSignalCount } });
+    }
     return { asset, action, signal, score, positionSizePercent, leverage, stopLossPct, takeProfitPct, reason, isReliable };
   }
 

@@ -6,6 +6,7 @@ import { initTelegramBot, stopTelegramBot, sendAlert, sendSignalUpdate, setScore
 import { CollectorOrchestrator } from './collectors/index.js';
 import { SignalProcessor, CompositeScoreEngine, DecisionEngine } from './engine/index.js';
 import { BybitClient, PaperTrader, PositionManager } from './execution/index.js';
+import { SignalAuditor } from '@nerv/shared';
 
 const log = createModuleLogger('main');
 
@@ -19,6 +20,7 @@ let orchestrator: CollectorOrchestrator | null = null;
 let scoringTimer: NodeJS.Timeout | null = null;
 let positionCheckTimer: NodeJS.Timeout | null = null;
 let dashboardTimer: NodeJS.Timeout | null = null;
+let auditorInstance: SignalAuditor | null = null;
 
 async function main(): Promise<void> {
   log.info('=== On-Chain Futures Bot Starting ===');
@@ -32,6 +34,11 @@ async function main(): Promise<void> {
     log.warn('Running without database — data will not be persisted');
   }
 
+  const auditor = new SignalAuditor(supabase, 'onchain', {
+    enabled: process.env['SIGNAL_AUDIT_ENABLED'] !== 'false',
+  });
+  auditorInstance = auditor;
+
   initTelegramBot();
 
   orchestrator = new CollectorOrchestrator();
@@ -40,8 +47,8 @@ async function main(): Promise<void> {
   orchestrator.start();
 
   const signalProcessor = new SignalProcessor();
-  const compositeScoreEngine = new CompositeScoreEngine(signalProcessor);
-  const decisionEngine = new DecisionEngine(compositeScoreEngine);
+  const compositeScoreEngine = new CompositeScoreEngine(signalProcessor, auditor);
+  const decisionEngine = new DecisionEngine(compositeScoreEngine, auditor);
   setScoreEngine(compositeScoreEngine);
 
   const bybitClient = new BybitClient(
@@ -107,6 +114,7 @@ function shutdown(signal: string): void {
   if (positionCheckTimer) clearInterval(positionCheckTimer);
   if (dashboardTimer) clearInterval(dashboardTimer);
   stopTelegramBot();
+  auditorInstance?.shutdown().catch(() => {});
   log.info('Shutdown complete');
   process.exit(0);
 }

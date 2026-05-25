@@ -23,6 +23,7 @@ import {
   Candle,
   Swing,
 } from '../types/index.js';
+import type { SignalAuditor } from '@nerv/shared';
 import { RISK_CONFIG } from '../config/risk.js';
 import { SCORING_CONFIG } from '../config/scoring.js';
 import { isKillzoneActive } from './sessionFilter.js';
@@ -200,8 +201,11 @@ function calculateConfidence(params: {
  * Conditions are checked in order of importance.
  *
  * @param ctx - Full signal context (bias, sweeps, FVGs, structure, price)
+ * @param auditor - Optional signal auditor for pipeline event logging
+ * @param symbol - Trading symbol (e.g. 'BTCUSDT') for audit records
  */
-export function detectSignal(ctx: SignalContext): TradingSignal | null {
+export function detectSignal(ctx: SignalContext, auditor?: SignalAuditor, symbol?: string): TradingSignal | null {
+  const sym = symbol ?? 'UNKNOWN';
   const {
     bias, recentSweeps, fvgs, liquidityLevels,
     structureState15m, structureState5m,
@@ -211,12 +215,14 @@ export function detectSignal(ctx: SignalContext): TradingSignal | null {
   // 1. Bias must be directional
   if (bias.bias === 'NO_TRADE') {
     log.info('[Step 0] Bias=NO_TRADE — pipeline blocked');
+    auditor?.log({ symbol: sym, stage: 'BIAS_CHECK', outcome: 'REJECT', rejectionReason: 'Bias=NO_TRADE' });
     return null;
   }
 
   // 2. Must be in a killzone
   if (!isKillzoneActive()) {
     log.debug('detectSignal: not in killzone — skipping');
+    auditor?.log({ symbol: sym, stage: 'KILLZONE_CHECK', outcome: 'REJECT', rejectionReason: 'Not in killzone' });
     return null;
   }
 
@@ -232,6 +238,7 @@ export function detectSignal(ctx: SignalContext): TradingSignal | null {
 
   if (!qualifyingSweep) {
     log.info(`[Step 1] Sweep: FAIL — no qualifying sweep (total recent sweeps: ${recentSweeps.length})`);
+    auditor?.log({ symbol: sym, stage: 'SWEEP_CHECK', outcome: 'REJECT', rejectionReason: `No qualifying sweep (total: ${recentSweeps.length})` });
     return null;
   }
   log.info(`[Step 1] Sweep: OK — score=${qualifyingSweep.score} type=${qualifyingSweep.liquidityLevel.type} @ ${qualifyingSweep.liquidityLevel.level.toFixed(2)}`);
@@ -249,6 +256,7 @@ export function detectSignal(ctx: SignalContext): TradingSignal | null {
 
   if (!has15mSMS && !has5mSMS) {
     log.info(`[Step 2] MSS: FAIL — no SMS on 5M or 15M (15M last=${structureState15m.lastEvent} 5M last=${structureState5m.lastEvent})`);
+    auditor?.log({ symbol: sym, stage: 'MSS_CHECK', outcome: 'REJECT', rejectionReason: `No SMS (15M:${structureState15m.lastEvent} 5M:${structureState5m.lastEvent})` });
     return null;
   }
   const mssDetail = has15mSMS ? `15M:${structureState15m.lastEvent}` : `5M:${structureState5m.lastEvent}`;
@@ -262,6 +270,7 @@ export function detectSignal(ctx: SignalContext): TradingSignal | null {
 
   if (!entryFVG) {
     log.info(`[Step 3] FVG: FAIL — no entry FVG found for ${fvgType} (total active FVGs: ${activeOpenFVGs.length})`);
+    auditor?.log({ symbol: sym, stage: 'FVG_ENTRY_CHECK', outcome: 'REJECT', rejectionReason: `No ${fvgType} entry FVG (active: ${activeOpenFVGs.length})` });
     return null;
   }
   log.info(`[Step 3] FVG: OK — ${fvgType} quality=${entryFVG.quality} @ CE=${entryFVG.ce.toFixed(2)} (${entryFVG.bottom.toFixed(2)}–${entryFVG.top.toFixed(2)})`);
@@ -290,6 +299,7 @@ export function detectSignal(ctx: SignalContext): TradingSignal | null {
 
   if (!inCorrectZone) {
     log.info(`[Step 4] Zone: FAIL — price ${currentPrice.toFixed(2)} not in correct zone for ${direction} (need ${direction === 'LONG' ? 'DISCOUNT' : 'PREMIUM'})`);
+    auditor?.log({ symbol: sym, stage: 'ZONE_CHECK', outcome: 'REJECT', rejectionReason: `Price not in ${direction === 'LONG' ? 'DISCOUNT' : 'PREMIUM'} zone`, metadata: { currentPrice, direction } });
     return null;
   }
   log.info(`[Step 4] Zone: OK — ${direction === 'LONG' ? 'DISCOUNT' : 'PREMIUM'} | OTE=${inOTE}`);
@@ -298,6 +308,7 @@ export function detectSignal(ctx: SignalContext): TradingSignal | null {
   const entryPrice = direction === 'LONG' ? entryFVG.ce : entryFVG.ce;
   if (hasBlockingLiquidity(liquidityLevels, direction, entryPrice)) {
     log.info('[Step 5] Liquidity: FAIL — blocking liquidity found near entry');
+    auditor?.log({ symbol: sym, stage: 'LIQUIDITY_CHECK', outcome: 'REJECT', rejectionReason: 'Blocking liquidity near entry', metadata: { direction, entryPrice } });
     return null;
   }
   log.info('[Step 5] Liquidity: OK — path clear');
@@ -334,6 +345,7 @@ export function detectSignal(ctx: SignalContext): TradingSignal | null {
 
   if (rrRatio < RISK_CONFIG.minRR) {
     log.debug(`detectSignal: R:R too low (${rrRatio.toFixed(2)} < ${RISK_CONFIG.minRR})`);
+    auditor?.log({ symbol: sym, stage: 'RR_CHECK', outcome: 'REJECT', rejectionReason: `R:R ${rrRatio.toFixed(2)} < min ${RISK_CONFIG.minRR}`, metadata: { rrRatio, direction } });
     return null;
   }
 
@@ -356,6 +368,7 @@ export function detectSignal(ctx: SignalContext): TradingSignal | null {
 
   if (confidence < MIN_CONFIDENCE) {
     log.info(`[Step 6] Confidence: FAIL — ${confidence} < ${MIN_CONFIDENCE} (rr=${rrRatio.toFixed(1)} disp=${dispResult.score})`);
+    auditor?.log({ symbol: sym, stage: 'CONFIDENCE_CHECK', outcome: 'REJECT', rejectionReason: `Confidence ${confidence} < ${MIN_CONFIDENCE}`, metadata: { confidence, rrRatio, dispScore: dispResult.score } });
     return null;
   }
   log.info(`[Step 6] Confidence: OK — ${confidence}/100 | R:R=${rrRatio.toFixed(1)} | SL=${stopLoss.toFixed(2)} | TP1=${tp1.toFixed(2)}`);
@@ -375,6 +388,7 @@ export function detectSignal(ctx: SignalContext): TradingSignal | null {
   log.info(
     `SIGNAL: ${direction} | Entry: ${entryPrice.toFixed(2)} | SL: ${stopLoss.toFixed(2)} | TP1: ${tp1.toFixed(2)} | TP2: ${tp2.toFixed(2)} | R:R: ${rrRatio.toFixed(1)} | Conf: ${confidence}`,
   );
+  auditor?.log({ symbol: sym, stage: 'SIGNAL_EMITTED', outcome: 'PASS', metadata: { direction, entryPrice, rrRatio: +rrRatio.toFixed(2), confidence } });
 
   return signal;
 }

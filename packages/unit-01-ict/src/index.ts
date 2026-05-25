@@ -19,6 +19,7 @@ import { analyzeStructure, detectSMS } from './analyzer/marketStructure.js';
 import { computeDailyBias, BiasContext } from './engine/biasEngine.js';
 import { detectSignal, TradingSignal, SignalContext } from './engine/signalDetector.js';
 import { PositionManager } from './execution/positionManager.js';
+import { SignalAuditor } from '@nerv/shared';
 import { resetDaily, resetWeekly, updateEquity, getRiskState, isKillSwitchActive } from './execution/riskManager.js';
 import { getOpenPositions, getTradeHistory, closeAllPaperPositions } from './execution/paperTrader.js';
 import type {
@@ -46,6 +47,7 @@ let currentBias: DailyBias | null = null;
 
 // Phase 3 execution state
 let accountBalance = parseFloat(process.env['PAPER_BALANCE'] ?? '10000');
+let auditor: SignalAuditor;
 
 /** Debounce cache — prevents the same SMS/CHOCH from re-firing every 5 min cycle */
 const lastSMSEvent: Partial<Record<Timeframe, {
@@ -99,6 +101,12 @@ async function startup(): Promise<void> {
       // Do NOT crash — continue in memory-only mode
     }
   }
+
+  // Signal Auditor
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  auditor = new SignalAuditor(db as any, 'ict', {
+    enabled: process.env['SIGNAL_AUDIT_ENABLED'] !== 'false',
+  });
   // ──────────────────────────────────────────────────────────────────────────
 
   // Backfill candles
@@ -336,6 +344,7 @@ async function runAnalysisCycle(): Promise<void> {
 
     if (!currentBias || currentBias.bias === 'NO_TRADE') {
       log.info(`[Main] Bias result: ${currentBias?.bias ?? 'NONE'} (${currentBias?.biasConfidence ?? 'NONE'}) — SKIPPING signal detection`);
+      auditor?.log({ symbol: process.env['SYMBOL'] ?? 'BTCUSDT', stage: 'BIAS_CHECK', outcome: 'REJECT', rejectionReason: `Bias=${currentBias?.bias ?? 'NONE'}` });
       return;
     }
     log.info(`[Main] Bias result: ${currentBias.bias} (${currentBias.biasConfidence}) riskMult=${currentBias.riskMultiplier} — proceeding to signal detection`);
@@ -358,7 +367,7 @@ async function runAnalysisCycle(): Promise<void> {
       swings15m: swingCache['15m'] ?? [],
     };
 
-    const signal = detectSignal(signalCtx);
+    const signal = detectSignal(signalCtx, auditor, process.env['SYMBOL'] ?? 'BTCUSDT');
     if (signal) {
       await handleSignal(signal);
     }
@@ -394,6 +403,7 @@ async function handleSignal(signal: TradingSignal): Promise<void> {
   }
 
   // Execute via position manager
+  auditor?.log({ symbol: process.env['SYMBOL'] ?? 'BTCUSDT', stage: 'TRADE_EXECUTED', outcome: 'PASS', metadata: { direction: signal.direction, entryPrice: signal.entryFVG.ce, rrRatio: signal.rrRatio, confidence: signal.confidence } });
   await positionManager.executeSignal(signal, effectiveBalance);
   updateBotState();
 }
@@ -504,6 +514,7 @@ function setupShutdownHandlers(): void {
       }
     }
     await sendAlert(`⛔ ICT Bot stopping (${signal})`).catch(() => {});
+    auditor?.shutdown().catch(() => {});
     process.exit(0);
   };
 

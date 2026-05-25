@@ -4,6 +4,7 @@
 // ============================================================
 
 import { ema, sma } from '@nerv/shared';
+import type { SignalAuditor } from '@nerv/shared';
 import type {
   Candle,
   CandleWithIndicators,
@@ -26,11 +27,15 @@ export interface StrategyConfig {
 
 export class FVGStrategyEngine {
   private readonly config: StrategyConfig;
+  private readonly auditor?: SignalAuditor;
+  private readonly symbolName: string;
   private activeSignals: FVGSignal[] = [];
   private completedTrades: TradeResult[] = [];
 
-  constructor(config: StrategyConfig) {
+  constructor(config: StrategyConfig, auditor?: SignalAuditor, symbolName?: string) {
     this.config = config;
+    this.auditor = auditor;
+    this.symbolName = symbolName ?? 'UNKNOWN';
   }
 
   // ── Public API ───────────────────────────────────────────────
@@ -190,7 +195,10 @@ export class FVGStrategyEngine {
     if (c2Range === 0) return null;
 
     const bodyRatio = Math.abs(c2Body) / c2Range;
-    if (bodyRatio < cfg.impulseBodyRatio) return null;
+    if (bodyRatio < cfg.impulseBodyRatio) {
+      this.auditor?.log({ symbol: this.symbolName, stage: 'BODY_RATIO_CHECK', outcome: 'REJECT', rejectionReason: `bodyRatio ${bodyRatio.toFixed(2)} < ${cfg.impulseBodyRatio}`, metadata: { bodyRatio } });
+      return null;
+    }
 
     // ── Bullish FVG ──────────────────────────────────────────
     if (c2Body > 0) {
@@ -199,6 +207,7 @@ export class FVGStrategyEngine {
 
       if (fvgTop > fvgBottom) {
         const fvgSizePct = (fvgTop - fvgBottom) / fvgBottom;
+        this.auditor?.log({ symbol: this.symbolName, stage: 'PATTERN_DETECTED', outcome: 'PASS', metadata: { direction: 'LONG', fvgSizePct: +fvgSizePct.toFixed(5) } });
 
         if (fvgSizePct >= cfg.minFvgPct) {
           const entryPrice = fvgTop;
@@ -210,6 +219,7 @@ export class FVGStrategyEngine {
 
             // Trend filter: close must be above EMA200
             if (cfg.useTrendFilter && isFinite(c3.emaTrend) && c3.close < c3.emaTrend) {
+              this.auditor?.log({ symbol: this.symbolName, stage: 'EMA200_CHECK', outcome: 'REJECT', rejectionReason: `close ${c3.close.toFixed(2)} below EMA200 ${c3.emaTrend.toFixed(2)}`, metadata: { close: c3.close, ema200: c3.emaTrend } });
               return null;
             }
 
@@ -228,9 +238,12 @@ export class FVGStrategyEngine {
               tpPct: cfg.tpPct, fvgSizePct, bodyRatio, i,
               trendAligned: true,
             });
+            this.auditor?.log({ symbol: this.symbolName, stage: 'SIGNAL_EMITTED', outcome: 'PASS', metadata: { direction: 'LONG', entryPrice, slPct: +slPct.toFixed(4), fvgSizePct: +fvgSizePct.toFixed(5) } });
             this.activeSignals.push(signal);
             return signal;
           }
+        } else {
+          this.auditor?.log({ symbol: this.symbolName, stage: 'MIN_SIZE_CHECK', outcome: 'REJECT', rejectionReason: `fvgSizePct ${(fvgSizePct * 100).toFixed(3)}% < min ${(cfg.minFvgPct * 100).toFixed(3)}%`, metadata: { direction: 'LONG', fvgSizePct: +fvgSizePct.toFixed(5) } });
         }
       }
     }
@@ -242,6 +255,7 @@ export class FVGStrategyEngine {
 
       if (fvgTop > fvgBottom) {
         const fvgSizePct = (fvgTop - fvgBottom) / fvgBottom;
+        this.auditor?.log({ symbol: this.symbolName, stage: 'PATTERN_DETECTED', outcome: 'PASS', metadata: { direction: 'SHORT', fvgSizePct: +fvgSizePct.toFixed(5) } });
 
         if (fvgSizePct >= cfg.minFvgPct) {
           const entryPrice = fvgBottom;
@@ -253,6 +267,7 @@ export class FVGStrategyEngine {
 
             // Trend filter: close must be below EMA200
             if (cfg.useTrendFilter && isFinite(c3.emaTrend) && c3.close > c3.emaTrend) {
+              this.auditor?.log({ symbol: this.symbolName, stage: 'EMA200_CHECK', outcome: 'REJECT', rejectionReason: `close ${c3.close.toFixed(2)} above EMA200 ${c3.emaTrend.toFixed(2)}`, metadata: { close: c3.close, ema200: c3.emaTrend } });
               return null;
             }
 
@@ -270,9 +285,12 @@ export class FVGStrategyEngine {
               tpPct: cfg.tpPct, fvgSizePct, bodyRatio, i,
               trendAligned: true,
             });
+            this.auditor?.log({ symbol: this.symbolName, stage: 'SIGNAL_EMITTED', outcome: 'PASS', metadata: { direction: 'SHORT', entryPrice, slPct: +slPct.toFixed(4), fvgSizePct: +fvgSizePct.toFixed(5) } });
             this.activeSignals.push(signal);
             return signal;
           }
+        } else {
+          this.auditor?.log({ symbol: this.symbolName, stage: 'MIN_SIZE_CHECK', outcome: 'REJECT', rejectionReason: `fvgSizePct ${(fvgSizePct * 100).toFixed(3)}% < min ${(cfg.minFvgPct * 100).toFixed(3)}%`, metadata: { direction: 'SHORT', fvgSizePct: +fvgSizePct.toFixed(5) } });
         }
       }
     }

@@ -22,6 +22,7 @@ import {
 } from './monitoring/telegram.js';
 import type { FVGSignal, TradeResult } from './types/index.js';
 import type { CommandType } from '@nerv/shared';
+import { SignalAuditor } from '@nerv/shared';
 
 // ── Loop timings ──────────────────────────────────────────────
 
@@ -59,6 +60,7 @@ let tradeCount = 0;
 // Globals set after config
 let exchange: BybitConnector;
 let strategy: FVGStrategyEngine;
+let auditor: SignalAuditor;
 let symbol: string;
 let intervalStr: string;
 let leverage: number;
@@ -289,6 +291,11 @@ async function main(): Promise<void> {
   const sbKey = process.env['SUPABASE_SERVICE_KEY'] ?? process.env['SUPABASE_ANON_KEY'];
   if (sbUrl && sbKey) initSupabase(sbUrl, sbKey);
 
+  // Signal Auditor
+  auditor = new SignalAuditor(getSupabaseClient(), 'fvg', {
+    enabled: process.env['SIGNAL_AUDIT_ENABLED'] !== 'false',
+  });
+
   // Telegram
   initTelegram(config.notifications.telegramToken, config.notifications.telegramChatId, config.notifications.enabled);
 
@@ -305,7 +312,7 @@ async function main(): Promise<void> {
   killSwitchLossPct = config.risk.killSwitchLossPct;
 
   // Strategy
-  strategy = new FVGStrategyEngine(config.strategy);
+  strategy = new FVGStrategyEngine(config.strategy, auditor, config.trading.symbol);
 
   // Instrument info
   const instInfo = await exchange.getInstrumentInfo(symbol);
@@ -442,6 +449,7 @@ async function main(): Promise<void> {
               fvgSizePct: signal.fvgSizePct,
               currentPrice: latest.close,
             });
+            auditor.log({ symbol, stage: 'TRADE_EXECUTED', outcome: 'PASS', metadata: { direction: signal.direction, entryPrice: signal.entryPrice, slPct: signal.slPct, fvgSizePct: signal.fvgSizePct } });
             await placeEntryOrder(signal);
           }
         }
@@ -476,6 +484,7 @@ async function main(): Promise<void> {
   }
 
   stopDashboard();
+  await auditor.shutdown();
   const finalBal = await exchange.getBalance();
   console.log(`\nBot stopped | Final balance: ${finalBal.total.toFixed(2)} USDT`);
   await sendStopped(`Final balance: $${finalBal.total.toFixed(2)}`);
