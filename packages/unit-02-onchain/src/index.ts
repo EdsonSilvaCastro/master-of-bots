@@ -48,7 +48,10 @@ async function main(): Promise<void> {
 
   const signalProcessor = new SignalProcessor();
   const compositeScoreEngine = new CompositeScoreEngine(signalProcessor, auditor);
-  const decisionEngine = new DecisionEngine(compositeScoreEngine, auditor);
+  const decisionEngine = new DecisionEngine(compositeScoreEngine, auditor, {
+    blockOffSession: process.env['ONCHAIN_BLOCK_OFF_SESSION'] === 'true',
+    maxScoreAbs: process.env['ONCHAIN_MAX_SCORE_ABS'] ? parseFloat(process.env['ONCHAIN_MAX_SCORE_ABS']) : undefined,
+  });
   setScoreEngine(compositeScoreEngine);
 
   const bybitClient = new BybitClient(

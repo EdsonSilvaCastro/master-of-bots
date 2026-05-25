@@ -3,14 +3,23 @@ import { ASSET_CONFIGS, SUPPORTED_ASSETS } from '../config/assets.js';
 import { RISK_CONFIG } from '../config/risk.js';
 import { Asset, TradeDecision, CompositeScoreResult } from '../types/index.js';
 import { CompositeScoreEngine } from './compositeScore.js';
+import { getCurrentKillzone } from '@nerv/shared';
 import type { SignalAuditor } from '@nerv/shared';
 
 const log = createModuleLogger('decision-engine');
+
+export interface DecisionEngineOptions {
+  /** B1: Block OPEN trades outside active trading sessions (london/ny_open/ny_pm) */
+  blockOffSession?: boolean;
+  /** B2: Block OPEN trades when |score| exceeds this cap (prevents overfit extremes) */
+  maxScoreAbs?: number;
+}
 
 export class DecisionEngine {
   constructor(
     private readonly scoreEngine: CompositeScoreEngine,
     private readonly auditor?: SignalAuditor,
+    private readonly options: DecisionEngineOptions = {},
   ) {}
 
   /**
@@ -28,6 +37,30 @@ export class DecisionEngine {
       log.warn(`${asset}: ${reason}`);
       this.auditor?.log({ symbol: `${asset}USDT`, stage: 'SCORE_THRESHOLD_CHECK', outcome: 'REJECT', rejectionReason: reason, metadata: { freshSignalCount, score } });
       return { asset, action: 'NO_ACTION', signal, score, positionSizePercent: 0, leverage: 0, stopLossPct, takeProfitPct, reason, isReliable: false };
+    }
+
+    // Only B1/B2 apply to directional trade signals
+    const isDirectional = signal === 'STRONG_LONG' || signal === 'LONG' || signal === 'SHORT' || signal === 'STRONG_SHORT';
+
+    // ── B1: Off-session gate ───────────────────────────────────────────────
+    if (isDirectional && this.options.blockOffSession) {
+      const killzone = getCurrentKillzone(new Date());
+      if (killzone === 'off_session') {
+        const reason = `Off session (${new Date().toUTCString().slice(17, 22)} UTC) — B1 gate blocked`;
+        log.info(`${asset}: B1 REJECT — ${reason}`);
+        this.auditor?.log({ symbol: `${asset}USDT`, stage: 'KILLZONE_GATE_B1', outcome: 'REJECT', rejectionReason: reason, metadata: { signal, score, killzone } });
+        return { asset, action: 'NO_ACTION', signal, score, positionSizePercent: 0, leverage: 0, stopLossPct, takeProfitPct, reason, isReliable };
+      }
+      log.debug(`${asset}: B1 PASS — killzone=${killzone}`);
+      this.auditor?.log({ symbol: `${asset}USDT`, stage: 'KILLZONE_GATE_B1', outcome: 'PASS', metadata: { killzone, signal, score } });
+    }
+
+    // ── B2: Score cap gate ─────────────────────────────────────────────────
+    if (isDirectional && this.options.maxScoreAbs !== undefined && Math.abs(score) > this.options.maxScoreAbs) {
+      const reason = `Score |${score}| > cap ${this.options.maxScoreAbs} — B2 gate blocked`;
+      log.info(`${asset}: B2 REJECT — ${reason}`);
+      this.auditor?.log({ symbol: `${asset}USDT`, stage: 'SCORE_CAP_GATE_B2', outcome: 'REJECT', rejectionReason: reason, metadata: { signal, score, cap: this.options.maxScoreAbs } });
+      return { asset, action: 'NO_ACTION', signal, score, positionSizePercent: 0, leverage: 0, stopLossPct, takeProfitPct, reason, isReliable };
     }
 
     let action: TradeDecision['action'];
