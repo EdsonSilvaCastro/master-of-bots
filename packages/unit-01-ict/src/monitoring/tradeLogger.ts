@@ -24,8 +24,11 @@ const STATUS_MAP: Record<string, string> = {
  * Maintains the same signature as the old tradeLogger so positionManager.ts is unchanged.
  */
 export async function logTrade(trade: Trade): Promise<void> {
-  const url = process.env['SUPABASE_URL'];
-  const key = process.env['SUPABASE_SERVICE_KEY'] ?? process.env['SUPABASE_ANON_KEY'];
+  // Prefer the dashboard service key (bypasses RLS) over the bot-scoped anon key
+  const url = process.env['DASHBOARD_SUPABASE_URL'] ?? process.env['SUPABASE_URL'];
+  const key = process.env['DASHBOARD_SUPABASE_SERVICE_KEY']
+    ?? process.env['SUPABASE_SERVICE_KEY']
+    ?? process.env['SUPABASE_ANON_KEY'];
 
   if (!url || !key) {
     console.warn('[TradeLogger] Supabase not configured — trade not persisted');

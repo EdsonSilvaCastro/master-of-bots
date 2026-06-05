@@ -3,7 +3,7 @@ import { RiskConfig } from '../types/index.js';
 export const RISK_CONFIG: RiskConfig = {
   maxRiskPerTrade: 0.02,
   normalRisk: 0.01,
-  maxLeverage: 5,
+  maxLeverage: 3,
   maxConcurrentPositions: 3,
   cooldownAfterLossMs: 4 * 60 * 60 * 1000, // 4 hours
   maxDailyTrades: 6,
