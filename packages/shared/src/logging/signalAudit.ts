@@ -1,6 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 
-export type BotName = 'fvg' | 'ict' | 'onchain';
+export type BotName = 'fvg' | 'ict' | 'onchain' | 'tsmom';
 
 export interface SignalAuditEvent {
   symbol: string;

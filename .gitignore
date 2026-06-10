@@ -1,7 +1,11 @@
 .env
 .env.unit-*
+.env.tsmom
 !.env.example
 !.env.unit-*.example
 node_modules/
 dist/
 *.js.map
+*.tsbuildinfo
+.DS_Store
+research/data/

@@ -2,7 +2,7 @@ export type TradeDirection = 'LONG' | 'SHORT';
 export type TradeStatus = 'OPEN' | 'CLOSED' | 'STOPPED' | 'TP_HIT' | 'TRAILING' | 'MANUAL';
 export type BiasConfidence = 'FULL' | 'REDUCED';
 export type Killzone = 'asian' | 'london' | 'ny_open' | 'ny_pm' | 'off_session';
-export type BotName = 'fvg' | 'ict' | 'onchain';
+export type BotName = 'fvg' | 'ict' | 'onchain' | 'tsmom';
 
 export interface TradeRecord {
   id?: string;
