@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import logger, { createModuleLogger } from './monitoring/logger.js';
 import { getSupabaseClient } from './database/supabase.js';
-import { sendHeartbeat, checkDashboardCommands, isPaused } from './database/dashboardClient.js';
+import { sendHeartbeat, checkDashboardCommands, isPaused, setPaused } from './database/dashboardClient.js';
 import { initTelegramBot, stopTelegramBot, sendAlert, sendSignalUpdate, setScoreEngine } from './monitoring/telegramBot.js';
 import { CollectorOrchestrator } from './collectors/index.js';
 import { SignalProcessor, CompositeScoreEngine, DecisionEngine } from './engine/index.js';
@@ -65,6 +65,11 @@ async function main(): Promise<void> {
     isPaperMode ? paperTrader : null,
     isPaperMode,
   );
+  positionManager.onPerformancePause = async (reason) => {
+    log.warn(`PerformanceTracker pausing bot: ${reason}`);
+    await sendAlert(`🛑 Performance circuit breaker — bot paused\n${reason}`);
+    setPaused(true);
+  };
 
   dashboardTimer = setInterval(async () => {
     await checkDashboardCommands(() => shutdown('KILL'));

@@ -10,5 +10,5 @@ export const RISK_CONFIG: RiskConfig = {
   trailingStopActivation: 1.5, // 1.5x SL distance
   maxDrawdownPct: 0.15, // 15% kill switch
   consecutiveLossLimit: 5,
-  takeProfitRatio: 2, // 2:1 R:R
+  takeProfitRatio: 3, // 3:1 R:R — raised from 2:1 to widen avg-win vs avg-loss
 };

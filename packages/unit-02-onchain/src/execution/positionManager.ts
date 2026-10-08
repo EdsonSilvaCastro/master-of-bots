@@ -7,6 +7,7 @@ import { RISK_CONFIG } from '../config/risk.js';
 import { Asset, TradeDecision, PositionSizeResult } from '../types/index.js';
 import { BybitClient } from './bybitClient.js';
 import { PaperTrader } from './paperTrader.js';
+import { PerformanceTracker, PerformanceAlert } from '../monitoring/performanceTracker.js';
 
 const log = createModuleLogger('position-manager');
 
@@ -21,6 +22,10 @@ export class PositionManager {
   private consecutiveLosses = 0;
   private peakBalance = 0;
   private lastDailyReset = Date.now();
+  private perfTracker: PerformanceTracker | null = null;
+
+  /** Callback invoked when the performance circuit breaker trips. */
+  onPerformancePause?: (reason: string) => void;
 
   constructor(
     private readonly bybitClient: BybitClient,
@@ -37,6 +42,7 @@ export class PositionManager {
   private async initPeakBalance(): Promise<void> {
     const bal = await this.getBalance();
     this.peakBalance = bal;
+    this.perfTracker = new PerformanceTracker(bal);
   }
 
   private scheduleMidnightReset(): void {
@@ -298,6 +304,19 @@ export class PositionManager {
 
     log.info(msg);
     await sendAlert(msg);
+
+    // Performance circuit breaker: check after every close
+    if (this.perfTracker) {
+      const alert = this.perfTracker.recordClose(pnlUsdt, currentBalance);
+      if (alert.shouldAlert && alert.alertMessage) {
+        log.warn(`Performance alert: ${alert.alertMessage}`);
+        await sendAlert(`⚠️ Performance Alert\n${alert.alertMessage}`);
+      }
+      if (alert.shouldPause && alert.pauseReason) {
+        log.warn(`Performance circuit breaker tripped: ${alert.pauseReason}`);
+        this.onPerformancePause?.(alert.pauseReason);
+      }
+    }
   }
 
   // ─── Periodic management ──────────────────────────────────────────────────────

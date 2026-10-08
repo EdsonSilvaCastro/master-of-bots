@@ -1,11 +1,11 @@
 import { SignalWeight, ScoreThresholds, SignalDirection } from '../types/index.js';
 
 export const SIGNAL_WEIGHTS: SignalWeight[] = [
-  { name: 'exchange_netflow', weight: 2.5 },
   { name: 'whale_activity', weight: 2.0 },
   { name: 'funding_rate', weight: 1.5 },
   { name: 'oi_delta', weight: 1.5 },
   { name: 'network_activity', weight: 1.0 },
+  { name: 'sentiment_fear_greed', weight: 1.0 },
 ];
 
 export const SCORE_THRESHOLDS: ScoreThresholds = {

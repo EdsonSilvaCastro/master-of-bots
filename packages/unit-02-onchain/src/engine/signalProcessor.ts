@@ -5,22 +5,22 @@ import { Asset } from '../types/index.js';
 const log = createModuleLogger('signal-processor');
 
 const SIGNAL_METRICS = [
-  'exchange_netflow',
   'whale_activity',
   'funding_rate',
   'oi_delta',
   'network_activity',
+  'sentiment_fear_greed',
 ] as const;
 
 type SignalMetric = typeof SIGNAL_METRICS[number];
 
 /** Maximum age (ms) before a signal is considered stale */
 const STALENESS_THRESHOLDS_MS: Record<SignalMetric, number> = {
-  exchange_netflow: 2 * 60 * 60 * 1000,   // 2 hours
   whale_activity: 30 * 60 * 1000,          // 30 minutes
   funding_rate: 16 * 60 * 60 * 1000,       // 16 hours
   oi_delta: 2 * 60 * 60 * 1000,            // 2 hours
   network_activity: 8 * 60 * 60 * 1000,    // 8 hours
+  sentiment_fear_greed: 2 * 60 * 60 * 1000, // 2 hours
 };
 
 export class SignalProcessor {

@@ -4,7 +4,7 @@ import { insertSignal } from '../database/supabase.js';
 import { SUPPORTED_ASSETS } from '../config/assets.js';
 import { Asset, CollectorResult } from '../types/index.js';
 
-const log = createModuleLogger('exchange-netflow');
+const log = createModuleLogger('sentiment');
 
 const FEAR_GREED_URL = 'https://api.alternative.me/fng/?limit=1';
 
@@ -17,20 +17,24 @@ interface FearGreedResponse {
 }
 
 /**
- * Uses the Crypto Fear & Greed Index (alternative.me) as a proxy for
- * exchange netflow / market sentiment.
+ * Collects the Crypto Fear & Greed Index (alternative.me) as a market
+ * sentiment signal. Stored under metric='sentiment_fear_greed'.
  *
- * Contrarian interpretation (consistent with ICT smart money logic):
- * - Extreme Fear  (<25)  → score +2  (smart money accumulating, bullish)
+ * Contrarian interpretation: retail extreme fear historically coincides
+ * with accumulation phases; extreme greed with distribution.
+ * - Extreme Fear  (<25)  → score +2
  * - Fear          (25-44) → score +1
  * - Neutral       (45-55) → score  0
  * - Greed         (56-75) → score -1
- * - Extreme Greed (>75)  → score -2  (smart money distributing, bearish)
+ * - Extreme Greed (>75)  → score -2
+ *
+ * Weight in composite score: 1.0 (was 2.5 as 'exchange_netflow' — reduced
+ * because this is a retail sentiment survey, not actual on-chain flow data).
  *
  * API: https://alternative.me/crypto/fear-and-greed-index/
  * Free, no API key required.
  */
-export class ExchangeNetflowCollector {
+export class SentimentCollector {
   async collect(): Promise<CollectorResult[]> {
     let normalized = 0;
     let rawValue = 50; // neutral default
@@ -49,12 +53,12 @@ export class ExchangeNetflowCollector {
 
     for (const asset of SUPPORTED_ASSETS) {
       try {
-        log.info(`${asset} fear/greed score: index=${rawValue}, normalized=${normalized}`);
+        log.info(`${asset} sentiment: index=${rawValue}, normalized=${normalized}`);
 
         await insertSignal({
           timestamp: new Date(),
           asset,
-          metric: 'exchange_netflow',
+          metric: 'sentiment_fear_greed',
           rawValue,
           normalized,
           source,
@@ -63,16 +67,16 @@ export class ExchangeNetflowCollector {
         results.push({
           success: true,
           asset,
-          metric: 'exchange_netflow',
+          metric: 'sentiment_fear_greed',
           rawValue,
           timestamp: new Date(),
         });
       } catch (err) {
-        log.error(`Failed to record netflow for ${asset}: ${(err as Error).message}`);
+        log.error(`Failed to record sentiment for ${asset}: ${(err as Error).message}`);
         results.push({
           success: false,
           asset,
-          metric: 'exchange_netflow',
+          metric: 'sentiment_fear_greed',
           rawValue: 0,
           timestamp: new Date(),
         });

@@ -3,7 +3,7 @@ import { createModuleLogger } from '../monitoring/logger.js';
 import { FundingRateCollector } from './fundingRate.js';
 import { OpenInterestCollector } from './openInterest.js';
 import { PriceDataCollector } from './priceData.js';
-import { ExchangeNetflowCollector } from './exchangeNetflow.js';
+import { SentimentCollector } from './exchangeNetflow.js';
 import { WhaleTrackerCollector } from './whaleTracker.js';
 import { NetworkActivityCollector } from './networkActivity.js';
 import { CollectorResult } from '../types/index.js';
@@ -41,8 +41,8 @@ export class CollectorOrchestrator {
         cronExpression: '*/15 * * * *', // Every 15 minutes
       },
       {
-        name: 'ExchangeNetflow',
-        collector: new ExchangeNetflowCollector(),
+        name: 'Sentiment',
+        collector: new SentimentCollector(),
         cronExpression: '5 * * * *', // Every 1 hour (offset by 5 min)
       },
       {
@@ -119,6 +119,6 @@ export class CollectorOrchestrator {
 export { FundingRateCollector } from './fundingRate.js';
 export { OpenInterestCollector } from './openInterest.js';
 export { PriceDataCollector } from './priceData.js';
-export { ExchangeNetflowCollector } from './exchangeNetflow.js';
+export { SentimentCollector } from './exchangeNetflow.js';
 export { WhaleTrackerCollector } from './whaleTracker.js';
 export { NetworkActivityCollector } from './networkActivity.js';

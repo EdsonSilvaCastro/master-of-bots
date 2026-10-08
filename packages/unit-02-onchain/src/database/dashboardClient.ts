@@ -24,6 +24,10 @@ export function isPaused(): boolean {
   return paused;
 }
 
+export function setPaused(value: boolean): void {
+  paused = value;
+}
+
 export async function sendHeartbeat(activePositions: number): Promise<void> {
   getClient();
   if (!heartbeat) return;
