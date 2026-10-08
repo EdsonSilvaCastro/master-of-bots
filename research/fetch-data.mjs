@@ -95,7 +95,7 @@ async function fetchFunding(symbol) {
 async function main() {
   await mkdir(DATA_DIR, { recursive: true });
   for (const symbol of SYMBOLS) {
-    for (const interval of ['D', '240']) {
+    for (const interval of ['D', '240', '60']) {
       process.stdout.write(`Fetching ${symbol} ${interval} klines... `);
       const candles = await fetchKlines(symbol, interval);
       const file = path.join(DATA_DIR, `${symbol}_${interval}.json`);

@@ -1,498 +1,229 @@
 // ============================================================
-// FVG BOT — MAIN ORCHESTRATOR
-// TypeScript port of bot.py (V2: FVG + Trend EMA200)
+// NERV Unit-00 — TSMOM-VT 4H (repurposed from FVG)
+//
+// Edge: research/EDGES-MULTI-TF.md — Edge 2
+//   OOS 2024-01→2026-06: Sharpe 0.62, MaxDD 22.2%, CAGR +12.8%
+//
+// Rebalances at each 4H candle close (UTC 00, 04, 08, 12, 16, 20).
+// Hourly cycle at :10 UTC; non-4H-boundary hours only mark-to-market
+// and check the kill switch — no new orders.
+// Paper-only; live execution not yet implemented.
 // ============================================================
 
-import process from 'process';
-import { loadConfig } from './config/index.js';
-import { BybitConnector } from './exchange/bybitConnector.js';
-import { FVGStrategyEngine } from './strategy/fvgDetector.js';
-import { initSupabase, getSupabaseClient, logTradeOpen, logTradeClose } from './database/supabase.js';
-import { initDashboard, stopDashboard, sendHeartbeat, setPaused, isPaused } from './monitoring/dashboard.js';
+import { z } from 'zod';
 import {
-  initTelegram,
-  sendStartup,
-  sendStopped,
-  sendSignalDetected,
-  sendTradeOpened,
-  sendTradeClosed,
-  sendRiskAlert,
-  sendError,
-  sendDailySummary,
-} from './monitoring/telegram.js';
-import type { FVGSignal, TradeResult } from './types/index.js';
-import type { CommandType } from '@nerv/shared';
-import { SignalAuditor } from '@nerv/shared';
+  createSupabaseClient, validateSupabaseConnection,
+  TelegramNotifier, TradeLogger, HeartbeatReporter, SignalAuditor,
+  CommandPoller, loadEnv,
+} from '@nerv/shared';
+import {
+  DEPLOYED_4H_PARAMS, FETCH_HISTORY_CANDLES, MIN_HISTORY_CANDLES,
+  assetDecision4h, portfolioWeights4h, rebalanceDelta4h,
+} from './strategy/tsmom4h.js';
+import { get4hCloses, getRecentFunding, getLastPrice } from './exchange/marketData4h.js';
+import { PaperPortfolio4h } from './execution/paperPortfolio4h.js';
 
-// ── Loop timings ──────────────────────────────────────────────
+const EnvSchema = z.object({
+  SUPABASE_URL: z.string().url(),
+  SUPABASE_KEY: z.string().min(20),
+  TELEGRAM_TOKEN: z.string().min(10),
+  TELEGRAM_CHAT_ID: z.string().min(5),
+  PAPER_TRADING: z.enum(['true', 'false']).default('true'),
+  PAPER_BALANCE: z.string().default('10000'),
+  SIGNAL_AUDIT_ENABLED: z.string().transform((v) => v === 'true').default('true'),
+  TSMOM4H_SYMBOLS: z.string().default('BTCUSDT,ETHUSDT,SOLUSDT'),
+  TSMOM4H_MAX_DRAWDOWN: z.string().default('0.15'),
+});
 
-const CHECK_INTERVAL_MS = 5 * 60 * 1000;   // 5 min price checks
+const BOT = 'fvg' as const; // kept as 'fvg' — same bot_name slot in signal_audit
 
-// ── State ─────────────────────────────────────────────────────
-
-let running = true;
-
-// Position tracking
-let hadPosition = false;
-let lastPositionEntry: number | null = null;
-let lastPositionSide: 'Buy' | 'Sell' | null = null;
-let lastPositionSize: number | null = null;
-let balanceBeforeTrade = 0;
-let positionOpenTime: Date | null = null;
-let openTradeId: string | null = null;
-
-// MAE/MFE
-let currentMae = 0;
-let currentMfe = 0;
-
-// Order tracking
-let currentOrderId: string | null = null;
-
-// Daily summary gate
-let lastDailySummary: string | null = null;
-
-// Risk manager state
-let dailyPnl = 0;
-let dailyResetDate: string = new Date().toISOString().slice(0, 10);
-let killed = false;
-let tradeCount = 0;
-
-// Globals set after config
-let exchange: BybitConnector;
-let strategy: FVGStrategyEngine;
-let auditor: SignalAuditor;
-let symbol: string;
-let intervalStr: string;
-let leverage: number;
-let positionSizePct: number;
-let peakBalance = 0;
-
-type InstrumentInfo = { minQty: number; qtyStep: number; tickSize: number };
-let instrument: InstrumentInfo = { minQty: 0.001, qtyStep: 0.001, tickSize: 0.01 };
-
-let maxDailyLossPct: number;
-let maxDrawdownPct: number;
-let killSwitchLossPct: number;
-
-// ── Risk manager ──────────────────────────────────────────────
-
-function checkRisk(currentBalance: number, tradePnl = 0): { safe: boolean; reason: string } {
-  if (killed) return { safe: false, reason: 'KILL SWITCH ACTIVATED' };
-
-  const today = new Date().toISOString().slice(0, 10);
-  if (today !== dailyResetDate) {
-    dailyPnl = 0;
-    dailyResetDate = today;
-  }
-  dailyPnl += tradePnl;
-
-  // Update peak balance
-  if (currentBalance > peakBalance) peakBalance = currentBalance;
-
-  if (peakBalance > 0) {
-    const dailyLossPct = Math.abs(dailyPnl) / peakBalance;
-    if (dailyPnl < 0 && dailyLossPct >= maxDailyLossPct) {
-      return { safe: false, reason: `Daily loss limit: ${(dailyLossPct * 100).toFixed(1)}%` };
-    }
-    const drawdown = (peakBalance - currentBalance) / peakBalance;
-    if (drawdown >= killSwitchLossPct) {
-      // Only hard-kill if balance is truly positive (not a demo reset to 0)
-      if (currentBalance > 0) {
-        killed = true;
-        return { safe: false, reason: `KILL SWITCH: ${(drawdown * 100).toFixed(1)}% drawdown` };
-      } else {
-        console.warn(`[Risk] Balance reported as ${currentBalance} — possible demo reset, skipping kill switch`);
-        return { safe: false, reason: 'Balance reported as 0 — possible broker reset, pausing' };
-      }
-    }
-    if (drawdown >= maxDrawdownPct) {
-      return { safe: false, reason: `Max drawdown: ${(drawdown * 100).toFixed(1)}%` };
-    }
-  }
-  return { safe: true, reason: 'OK' };
-}
-
-// ── MAE/MFE ───────────────────────────────────────────────────
-
-function updateMaeMfe(low: number, high: number): void {
-  if (!hadPosition || lastPositionEntry === null) return;
-  const entry = lastPositionEntry;
-  const isLong = lastPositionSide === 'Buy';
-  const adverse = isLong ? ((low - entry) / entry) * 100 : ((entry - high) / entry) * 100;
-  const favorable = isLong ? ((high - entry) / entry) * 100 : ((entry - low) / entry) * 100;
-  currentMae = Math.min(currentMae, adverse);
-  currentMfe = Math.max(currentMfe, favorable);
-}
-
-// ── Position sizing ───────────────────────────────────────────
-
-async function calcPositionSize(entryPrice: number): Promise<number> {
-  const balance = await exchange.getBalance();
-  // Bybit demo API can return available=0 or NaN — fall back to total equity
-  const usableBalance = (balance.available > 0 && isFinite(balance.available))
-    ? balance.available
-    : balance.total;
-  const riskAmount = usableBalance * positionSizePct;
-  const positionValue = riskAmount * leverage;
-  let qty = positionValue / entryPrice;
-  qty = exchange.roundQty(qty, instrument.qtyStep);
-  if (qty < instrument.minQty) qty = instrument.minQty;
-  console.log(`Position size: ${qty} | notional $${positionValue.toFixed(2)} @ ${leverage}x`);
-  return qty;
-}
-
-// ── Place entry order ─────────────────────────────────────────
-
-async function placeEntryOrder(signal: FVGSignal): Promise<void> {
-  const qty = await calcPositionSize(signal.entryPrice);
-  const side = signal.direction === 'LONG' ? 'Buy' : 'Sell';
-  const entry = exchange.roundPrice(signal.entryPrice, instrument.tickSize);
-  const sl = exchange.roundPrice(signal.stopLoss, instrument.tickSize);
-  const tp = exchange.roundPrice(signal.takeProfit, instrument.tickSize);
-
-  const result = await exchange.placeLimitOrder(symbol, side, qty, entry, sl, tp);
-
-  if (result.success) {
-    signal.orderId = result.orderId;
-    currentOrderId = result.orderId;
-    const margin = (qty * entry) / leverage;
-    await sendTradeOpened({ direction: signal.direction, symbol, entryPrice: entry, qty, sl, tp, leverage, margin });
-    console.log(`Entry order: ${signal.direction} @ ${entry} | orderId: ${result.orderId}`);
-  } else {
-    console.error(`Failed to place entry order: ${result.message}`);
-    signal.status = 'cancelled';
-  }
-}
-
-// ── Check order fill status ───────────────────────────────────
-
-async function checkOrderStatus(): Promise<void> {
-  if (!currentOrderId) return;
-  const openOrders = await exchange.getOpenOrders(symbol);
-  const stillOpen = openOrders.some((o) => o.orderId === currentOrderId);
-  if (!stillOpen) {
-    const status = await exchange.getOrderStatus(symbol, currentOrderId);
-    if (status?.status === 'Filled') {
-      console.log(`Entry order FILLED @ ${status.avgPrice}`);
-    } else if (status?.status === 'Cancelled' || status?.status === 'Rejected') {
-      console.log(`Entry order ${status.status}`);
-    }
-    currentOrderId = null;
-  }
-}
-
-// ── Emergency close ───────────────────────────────────────────
-
-async function emergencyClose(): Promise<void> {
-  console.warn('EMERGENCY CLOSE');
-  await exchange.cancelAllOrders(symbol);
-  currentOrderId = null;
-  const position = await exchange.getPosition(symbol);
-  if (position) await exchange.closePosition(symbol, position.side, position.size);
-}
-
-// ── Position closed handler ───────────────────────────────────
-
-async function handlePositionClosed(newBalance: number, isDemo: boolean): Promise<void> {
-  hadPosition = false;
-  const pnlUsd = newBalance - balanceBeforeTrade;
-  const pnlPct = balanceBeforeTrade > 0 ? pnlUsd / balanceBeforeTrade : 0;
-  const result: TradeResult['result'] = pnlUsd >= 0 ? 'TP' : 'SL';
-  const direction = lastPositionSide === 'Buy' ? 'LONG' : 'SHORT';
-  const openTime = positionOpenTime ?? new Date();
-  const durationMin = Math.round((Date.now() - openTime.getTime()) / 60_000);
-
-  tradeCount++;
-  dailyPnl += pnlUsd;
-
-  console.log(
-    `Position closed: ${result} | PnL: $${pnlUsd.toFixed(2)} (${(pnlPct * 100).toFixed(2)}%) ` +
-    `| MAE: ${currentMae.toFixed(2)}% MFE: ${currentMfe.toFixed(2)}%`,
-  );
-
-  await sendTradeClosed({ direction, symbol, pnlUsd, pnlPct, result, durationMin, mae: currentMae, mfe: currentMfe });
-
-  if (openTradeId) {
-    await logTradeClose(openTradeId, {
-      exitPrice: 0,
-      pnlUsd,
-      pnlPct: pnlPct * 100,
-      rrAchieved: 0,
-      status: result === 'TP' ? 'TP_HIT' : 'STOPPED',
-      maePct: currentMae,
-      mfePct: currentMfe,
-    });
-  }
-
-  lastPositionEntry = null;
-  lastPositionSide = null;
-  lastPositionSize = null;
-  positionOpenTime = null;
-  openTradeId = null;
-  currentMae = 0;
-  currentMfe = 0;
-  void isDemo; // used only for logging, suppresses unused variable warning
-}
-
-// ── Daily summary ─────────────────────────────────────────────
-
-async function checkDailySummary(totalBalance: number): Promise<void> {
-  const today = new Date().toISOString().slice(0, 10);
-  if (lastDailySummary === today) return;
-  lastDailySummary = today;
-  const stats = strategy.getStats();
-  await sendDailySummary({
-    balance: totalBalance,
-    tradesTotal: stats.trades,
-    wins: stats.wins,
-    losses: stats.losses,
-    totalPnlPct: stats.totalPnlPct,
-  });
-}
-
-// ── Dashboard command handler ─────────────────────────────────
-
-async function handleCommand(cmd: CommandType): Promise<void> {
-  switch (cmd) {
-    case 'PAUSE':
-      setPaused(true);
-      console.log('Bot PAUSED by dashboard');
-      break;
-    case 'RESUME':
-      setPaused(false);
-      console.log('Bot RESUMED by dashboard');
-      break;
-    case 'FLATTEN':
-      await emergencyClose();
-      setPaused(true);
-      console.log('FLATTEN executed by dashboard');
-      break;
-  }
-}
-
-// ── Graceful shutdown ──────────────────────────────────────────
-
-function shutdown(): void {
-  console.log('\nShutdown signal — stopping...');
-  running = false;
-}
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
-
+const REQUEST_GAP_MS = 300;
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-// ── MAIN ───────────────────────────────────────────────────────
-
 async function main(): Promise<void> {
-  const config = loadConfig();
+  const env = loadEnv(BOT, EnvSchema);
+  const symbols = env.TSMOM4H_SYMBOLS.split(',').map((s) => s.trim()).filter(Boolean);
+  const paper = env.PAPER_TRADING === 'true';
 
-  // Supabase
-  const sbUrl = process.env['SUPABASE_URL'];
-  const sbKey = process.env['SUPABASE_SERVICE_KEY'] ?? process.env['SUPABASE_ANON_KEY'];
-  if (sbUrl && sbKey) initSupabase(sbUrl, sbKey);
-
-  // Signal Auditor
-  auditor = new SignalAuditor(getSupabaseClient(), 'fvg', {
-    enabled: process.env['SIGNAL_AUDIT_ENABLED'] !== 'false',
-  });
-
-  // Telegram
-  initTelegram(config.notifications.telegramToken, config.notifications.telegramChatId, config.notifications.enabled);
-
-  // Exchange
-  exchange = new BybitConnector(config.exchange.apiKey, config.exchange.apiSecret, config.exchange.testnet, config.exchange.demo);
-
-  // Globals
-  symbol = config.trading.symbol;
-  intervalStr = config.trading.interval;
-  leverage = config.trading.leverage;
-  positionSizePct = config.trading.positionSizePct;
-  maxDailyLossPct = config.risk.maxDailyLossPct;
-  maxDrawdownPct = config.risk.maxDrawdownPct;
-  killSwitchLossPct = config.risk.killSwitchLossPct;
-
-  // Strategy
-  strategy = new FVGStrategyEngine(config.strategy, auditor, config.trading.symbol);
-
-  // Instrument info
-  const instInfo = await exchange.getInstrumentInfo(symbol);
-  if (instInfo) {
-    instrument = { minQty: instInfo.minQty, qtyStep: instInfo.qtyStep, tickSize: instInfo.tickSize };
-    console.log(`Instrument ${symbol}: minQty=${instrument.minQty} tickSize=${instrument.tickSize}`);
+  if (!paper) {
+    throw new Error('Unit-00 TSMOM-4H live execution is not implemented. Set PAPER_TRADING=true.');
   }
 
-  // Leverage & margin
-  await exchange.setLeverage(symbol, leverage);
-  await exchange.setMarginMode(symbol, config.trading.marginMode, leverage);
+  const supabase = createSupabaseClient(env.SUPABASE_URL, env.SUPABASE_KEY);
+  await validateSupabaseConnection(supabase);
 
-  // Initial balance — track as peak (updated dynamically each cycle)
-  const initBal = await exchange.getBalance();
-  peakBalance = initBal.total;
-  balanceBeforeTrade = peakBalance;
-  console.log(`Balance: ${peakBalance.toFixed(2)} USDT`);
+  const telegram = new TelegramNotifier(env.TELEGRAM_TOKEN, env.TELEGRAM_CHAT_ID, BOT);
+  const tradeLogger = new TradeLogger(supabase, BOT);
+  const heartbeat = new HeartbeatReporter(supabase, BOT);
+  const auditor = new SignalAuditor(supabase, BOT, { enabled: env.SIGNAL_AUDIT_ENABLED });
 
-  // Dashboard
-  initDashboard(getSupabaseClient(), handleCommand);
+  const initialBalance = Number(env.PAPER_BALANCE);
+  const maxDrawdown = Number(env.TSMOM4H_MAX_DRAWDOWN);
+  const portfolio = new PaperPortfolio4h(initialBalance, tradeLogger, telegram);
 
-  // Startup
-  const modeStr = config.exchange.demo ? 'DEMO' : config.exchange.testnet ? 'TESTNET' : 'LIVE';
-  await sendStartup(modeStr);
-  console.log(`\nFVG Bot started | ${symbol} ${intervalStr}m | ${modeStr} | ${leverage}x\n`);
+  let paused = false;
+  let killed = false;
+  let peakEquity = initialBalance;
 
-  const candleIntervalMs = parseInt(intervalStr, 10) * 60 * 1000;
-  let lastFullCheckMs = 0;
-  let candleCount = 0;
+  const poller = new CommandPoller(supabase, BOT, async (cmd) => {
+    if (cmd === 'PAUSE') { paused = true; heartbeat.setPaused(true); }
+    if (cmd === 'RESUME') { paused = false; heartbeat.setPaused(false); }
+    if (cmd === 'FLATTEN') {
+      const prices = await fetchPrices(symbols);
+      await portfolio.flattenAll(prices);
+      paused = true;
+      heartbeat.setPaused(true);
+      await telegram.send('⚠️ FLATTEN executed — all positions closed, bot paused.');
+    }
+  });
+  poller.start();
 
-  while (running) {
-    const cycleStart = Date.now();
+  async function fetchPrices(syms: string[]): Promise<Map<string, number>> {
+    const out = new Map<string, number>();
+    for (const [idx, s] of syms.entries()) {
+      if (idx > 0) await sleep(REQUEST_GAP_MS);
+      out.set(s, await getLastPrice(s));
+    }
+    return out;
+  }
+
+  async function cycle(isRebalance: boolean): Promise<void> {
+    const t0 = Date.now();
     try {
-      if (isPaused()) { await sleep(60_000); continue; }
+      const prices = await fetchPrices(symbols);
+      portfolio.markToMarket(prices);
 
-      const now = Date.now();
-      const balance = await exchange.getBalance();
-      const { safe, reason } = checkRisk(balance.total);
+      const equity = portfolio.getEquity();
+      peakEquity = Math.max(peakEquity, equity);
+      const dd = 1 - equity / peakEquity;
 
-      if (!safe) {
-        console.warn(`RISK LIMIT: ${reason}`);
-        await sendRiskAlert(reason);
-        await emergencyClose();
-        await sleep(60 * 60 * 1000);
-        continue;
+      if (!killed && dd >= maxDrawdown) {
+        killed = true;
+        await portfolio.flattenAll(prices);
+        paused = true;
+        heartbeat.setPaused(true);
+        await telegram.send(
+          `🛑 KILL SWITCH: drawdown ${(dd * 100).toFixed(1)}% ≥ ${(maxDrawdown * 100).toFixed(0)}%. Flattened & paused.`,
+        );
+        return;
       }
 
-      // ── Position tracking ─────────────────────────────────
-      const position = await exchange.getPosition(symbol);
+      if (paused || !isRebalance) {
+        console.log(
+          `[mark] equity=${equity.toFixed(2)} dd=${(dd * 100).toFixed(1)}% ${paused ? '(PAUSED)' : ''}`,
+        );
+        return;
+      }
 
-      if (position) {
-        if (!hadPosition) {
-          hadPosition = true;
-          lastPositionEntry = position.entryPrice;
-          lastPositionSide = position.side;
-          lastPositionSize = position.size;
-          balanceBeforeTrade = balance.total;
-          const orderPlacedInThisSession = currentOrderId !== null;
-          currentOrderId = null;
-          positionOpenTime = new Date();
-          currentMae = 0;
-          currentMfe = 0;
+      // ── Full 4H rebalance ─────────────────────────────────────
+      const decisions = [];
+      let nActive = 0;
 
-          console.log(`Position: ${position.side} ${position.size} @ ${position.entryPrice.toFixed(2)}`);
+      for (const [idx, symbol] of symbols.entries()) {
+        if (idx > 0) await sleep(REQUEST_GAP_MS);
+        const closes = await get4hCloses(symbol, FETCH_HISTORY_CANDLES);
 
-          // Only send open notification if the order was NOT placed in this session
-          // (i.e. bot restarted and detected a pre-existing position — sendTradeOpened
-          // was already called in placeEntryOrder for the same-session case)
-          if (!orderPlacedInThisSession) {
-            await sendTradeOpened({
-              direction: position.side === 'Buy' ? 'LONG' : 'SHORT',
-              symbol,
-              entryPrice: position.entryPrice,
-              qty: position.size,
-              sl: position.stopLoss ?? 0,
-              tp: position.takeProfit ?? 0,
-              leverage,
-              margin: (position.size * position.entryPrice) / leverage,
-            });
-          }
-
-          openTradeId = await logTradeOpen({
-            symbol,
-            direction: position.side === 'Buy' ? 'LONG' : 'SHORT',
-            entry_price: position.entryPrice,
-            stop_loss: position.stopLoss,
-            take_profit: position.takeProfit,
-            size_usdt: position.size * position.entryPrice,
-            leverage,
-            status: 'OPEN',
-            signal_metadata: {},
-            confidence: 'FULL',
-            opened_at: (positionOpenTime ?? new Date()).toISOString(),
-            is_paper: config.exchange.demo || config.exchange.testnet,
+        if (closes.length < MIN_HISTORY_CANDLES) {
+          auditor.log({
+            symbol, stage: 'HISTORY_CHECK', outcome: 'REJECT',
+            rejectionReason: `${closes.length} < ${MIN_HISTORY_CANDLES} 4H candles`,
           });
-        }
-        updateMaeMfe(position.markPrice, position.markPrice);
-
-      } else if (hadPosition) {
-        await handlePositionClosed(balance.total, config.exchange.demo || config.exchange.testnet);
-      }
-
-      // ── Full candle analysis ──────────────────────────────
-      if (now - lastFullCheckMs >= candleIntervalMs || lastFullCheckMs === 0) {
-        console.log(`\nCandle analysis @ ${new Date().toISOString()}`);
-        const candles = await exchange.getKlines(symbol, intervalStr, 250);
-
-        if (candles.length < 210) {
-          console.warn(`Not enough candles: ${candles.length}`);
-          await sleep(60_000);
           continue;
         }
 
-        candleCount = candles.length;
-        const latest = candles[candles.length - 1]!;
-        console.log(`Latest: ${latest.timestamp.toISOString()} | Close: ${latest.close.toFixed(2)}`);
-        console.log(`Balance: ${balance.total.toFixed(2)} USDT | UPnL: ${balance.unrealizedPnl.toFixed(2)}`);
+        nActive++;
+        await sleep(REQUEST_GAP_MS);
+        const funding = await getRecentFunding(symbol, DEPLOYED_4H_PARAMS.fundDays);
+        const d = assetDecision4h({ symbol, closes, recentFunding: funding }, DEPLOYED_4H_PARAMS);
 
-        if (hadPosition) updateMaeMfe(latest.low, latest.high);
+        auditor.log({
+          symbol,
+          stage: d.fundingStanddown ? 'FUNDING_FILTER' : 'SIGNAL_COMPUTED',
+          outcome: d.fundingStanddown ? 'REJECT' : 'PASS',
+          rejectionReason: d.fundingStanddown
+            ? `avgFunding ${(d.avgFunding * 100).toFixed(4)}%/8h vs thresh ${(DEPLOYED_4H_PARAMS.fundThresh * 100).toFixed(2)}%`
+            : undefined,
+          metadata: {
+            signal: d.signal,
+            realizedVol: +d.realizedVol.toFixed(4),
+            avgFunding: +d.avgFunding.toFixed(6),
+            rawWeight: +d.rawWeight.toFixed(4),
+          },
+        });
 
-        strategy.cancelExpiredSignals(candleCount);
-
-        if (!position && !currentOrderId) {
-          const signal = strategy.updateCandles(candles);
-          if (signal) {
-            console.log(`FVG: ${signal.direction} entry=${signal.entryPrice.toFixed(2)} sl=${signal.stopLoss.toFixed(2)} tp=${signal.takeProfit.toFixed(2)}`);
-            await sendSignalDetected({
-              direction: signal.direction,
-              entry: signal.entryPrice,
-              sl: signal.stopLoss,
-              tp: signal.takeProfit,
-              slPct: signal.slPct,
-              tpPct: signal.tpPct,
-              fvgSizePct: signal.fvgSizePct,
-              currentPrice: latest.close,
-            });
-            auditor.log({ symbol, stage: 'TRADE_EXECUTED', outcome: 'PASS', metadata: { direction: signal.direction, entryPrice: signal.entryPrice, slPct: signal.slPct, fvgSizePct: signal.fvgSizePct } });
-            await placeEntryOrder(signal);
-          }
-        }
-
-        const stats = strategy.getStats();
-        if (stats.trades > 0) {
-          console.log(`Stats: ${stats.trades} trades | WR: ${stats.winRate.toFixed(1)}% | PnL: ${stats.totalPnlPct.toFixed(2)}%`);
-        }
-
-        await checkDailySummary(balance.total);
-        lastFullCheckMs = now;
-
-      } else {
-        // Quick price check
-        const ticker = await exchange.getTicker(symbol);
-        if (ticker) {
-          if (hadPosition) updateMaeMfe(ticker.lastPrice, ticker.lastPrice);
-          if (!strategy.getActivePosition()) strategy.checkPendingFills(ticker.lastPrice, new Date());
-          if (currentOrderId && !position) await checkOrderStatus();
-        }
+        decisions.push(d);
       }
 
-      await sendHeartbeat(Date.now() - cycleStart, hadPosition);
-      await sleep(CHECK_INTERVAL_MS);
+      const targets = portfolioWeights4h(decisions, nActive, DEPLOYED_4H_PARAMS);
 
+      for (const [symbol, target] of targets) {
+        const current = portfolio.getWeight(symbol);
+        const delta = rebalanceDelta4h(current, target, DEPLOYED_4H_PARAMS.deadband);
+        if (delta === null) {
+          auditor.log({
+            symbol, stage: 'DEADBAND', outcome: 'REJECT',
+            rejectionReason: `|Δw| ≤ ${DEPLOYED_4H_PARAMS.deadband}`,
+            metadata: { current, target },
+          });
+          continue;
+        }
+        const price = prices.get(symbol);
+        if (price === undefined) continue;
+        await portfolio.setWeight(symbol, target, price);
+        auditor.log({ symbol, stage: 'REBALANCED', outcome: 'PASS', metadata: { from: current, to: target, price } });
+      }
+
+      console.log(
+        `[4h-rebalance] equity=${equity.toFixed(2)} dd=${(dd * 100).toFixed(1)}% ` +
+        `weights=${symbols.map((s) => `${s}:${portfolio.getWeight(s).toFixed(2)}`).join(' ')}`,
+      );
     } catch (err) {
-      const msg = (err as Error).message;
-      console.error(`Error in main loop: ${msg}`);
-      await sendError(msg);
-      await sleep(60_000);
+      console.error('[cycle] error:', (err as Error).message);
+      await telegram.send(`⚠️ Unit-00 cycle error: ${(err as Error).message}`);
+    } finally {
+      await heartbeat.send(Date.now() - t0, portfolio.openPositionCount());
     }
   }
 
-  stopDashboard();
-  await auditor.shutdown();
-  const finalBal = await exchange.getBalance();
-  console.log(`\nBot stopped | Final balance: ${finalBal.total.toFixed(2)} USDT`);
-  await sendStopped(`Final balance: $${finalBal.total.toFixed(2)}`);
-  void tradeCount; // suppress unused variable warning
-  void lastPositionSize;
+  // ── Schedule: hourly at :10 UTC; rebalance only at 4H boundaries ──
+  const is4hBoundary = (): boolean => new Date().getUTCHours() % 4 === 0;
+
+  const msUntilNext = (): number => {
+    const next = new Date();
+    next.setUTCMinutes(10, 0, 0);
+    if (next.getTime() <= Date.now()) next.setTime(next.getTime() + 60 * 60 * 1000);
+    return next.getTime() - Date.now();
+  };
+
+  const scheduleNext = (): void => {
+    setTimeout(() => void cycle(is4hBoundary()).finally(scheduleNext), msUntilNext());
+  };
+
+  await telegram.send(
+    `🚀 Unit-00 TSMOM-VT 4H online (paper). Symbols: ${symbols.join(', ')} | balance $${initialBalance}`,
+  );
+  await cycle(true); // always rebalance on startup
+  scheduleNext();
+
+  const shutdown = async (signal: string): Promise<void> => {
+    console.log(`${signal} received — flushing and exiting.`);
+    poller.stop();
+    await auditor.flush?.();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('unhandledRejection', (reason) => {
+    console.error('unhandledRejection:', reason);
+    void telegram.send(`💥 Unit-00 unhandledRejection: ${String(reason)}`);
+  });
+  process.on('uncaughtException', (err) => {
+    console.error('uncaughtException:', err);
+    void telegram.send(`💥 Unit-00 uncaughtException: ${err.message}`).finally(() => process.exit(1));
+  });
 }
 
-main().catch((err: unknown) => {
-  console.error('Fatal:', (err as Error).message);
+main().catch((err) => {
+  console.error('Fatal startup error:', err);
   process.exit(1);
 });
