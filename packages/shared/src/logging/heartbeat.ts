@@ -15,7 +15,11 @@ export class HeartbeatReporter {
     this.paused = paused;
   }
 
-  async send(cycleDurationMs: number, activePositions: number): Promise<void> {
+  async send(
+    cycleDurationMs: number,
+    activePositions: number,
+    metadata?: Record<string, unknown>,
+  ): Promise<void> {
     try {
       const mem = process.memoryUsage();
       await this.supabase.from('bot_heartbeats').insert({
@@ -24,6 +28,7 @@ export class HeartbeatReporter {
         mem_mb: Math.round(mem.rss / 1024 / 1024),
         cycle_duration_ms: cycleDurationMs,
         active_positions: activePositions,
+        ...(metadata !== undefined ? { metadata } : {}),
       });
     } catch (err) {
       console.warn(`Heartbeat failed: ${(err as Error).message}`);

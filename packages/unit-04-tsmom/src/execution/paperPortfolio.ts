@@ -35,6 +35,28 @@ export class PaperPortfolio {
     return this.equity;
   }
 
+  /**
+   * Restore state persisted before a restart (equity from the last
+   * heartbeat, holdings from OPEN rows in unified_trades). Call once,
+   * before the first markToMarket — lastPrices seeds on that first
+   * cycle, so the mark between the pre-restart price and now is
+   * skipped rather than double-counted.
+   */
+  restoreState(
+    equity: number,
+    holdings: Array<{ symbol: string; weight: number; entryPrice: number; tradeId: string; openedAt: string }>,
+  ): void {
+    this.equity = equity;
+    for (const h of holdings) {
+      this.holdings.set(h.symbol, {
+        weight: h.weight,
+        entryPrice: h.entryPrice,
+        tradeId: h.tradeId,
+        openedAt: h.openedAt,
+      });
+    }
+  }
+
   getWeight(symbol: string): number {
     return this.holdings.get(symbol)?.weight ?? 0;
   }

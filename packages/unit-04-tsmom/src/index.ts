@@ -1,7 +1,8 @@
 // ============================================================
 // NERV Unit-04 — TSMOM-VT (vol-targeted momentum + carry filter)
 //
-// Daily rebalance at 00:10 UTC on BTC/ETH/SOL USDT perps.
+// Hourly cycle at minute :20 UTC on BTC/ETH/SOL USDT perps; the
+// 00:20 UTC cycle is the daily rebalance (first after daily close).
 // Paper-only by default; live execution requires BOTH
 // PAPER_TRADING=false AND LIVE_TRADING_CONFIRMED=true (and is
 // not yet implemented — the bot refuses to start in that mode
@@ -38,6 +39,11 @@ const TsmomEnvSchema = z.object({
 const BOT = 'tsmom' as const;
 const HISTORY_DAYS = 200; // > max lookback (90) + vol window (30)
 
+// Gap between consecutive Bybit calls: the VPS IP is shared with the
+// other units, so our own bursts must stay gentle.
+const REQUEST_GAP_MS = 300;
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
 async function main(): Promise<void> {
   const env = loadEnv(BOT, TsmomEnvSchema);
   const symbols = env.TSMOM_SYMBOLS.split(',').map((s) => s.trim()).filter(Boolean);
@@ -66,6 +72,107 @@ async function main(): Promise<void> {
   let paused = false;
   let killed = false;
   let peakEquity = initialBalance;
+
+  // ── Live-graduation tracker ──────────────────────────────────
+  // Criteria before enabling live execution (see research/EDGE.md §7):
+  //   1. Paper running ≥ 90 days
+  //   2. ≥ 20 daily rebalance events
+  //   3. Paper MaxDD ≤ 35%
+  //   4. No kill-switch triggers
+  // graduationStartMs / rebalanceCount / maxObservedDD are persisted in the
+  // heartbeat metadata and restored by reconcileState, so restarts don't reset them.
+  let graduationStartMs = Date.now();
+  let rebalanceCount = 0;
+  let maxObservedDD = 0;
+
+  function logGraduationProgress(dd: number): void {
+    maxObservedDD = Math.max(maxObservedDD, dd);
+    const daysPaper = (Date.now() - graduationStartMs) / 86_400_000;
+    const checks = {
+      days: `${daysPaper.toFixed(1)}/90`,
+      rebalances: `${rebalanceCount}/20`,
+      maxDD: `${(maxObservedDD * 100).toFixed(1)}% (limit 35%)`,
+      killSwitch: killed ? 'TRIPPED ✗' : 'clean ✓',
+    };
+    const met = daysPaper >= 90 && rebalanceCount >= 20 && maxObservedDD <= 0.35 && !killed;
+    console.log(
+      `[graduation] ${met ? '✅ CRITERIA MET' : '⏳ in progress'} | ` +
+      Object.entries(checks).map(([k, v]) => `${k}=${v}`).join(' | '),
+    );
+  }
+  // ────────────────────────────────────────────────────────────
+
+  // ── State reconciliation (restart recovery) ─────────────────
+  // Rebuild in-memory state from Supabase so a restart neither
+  // orphans OPEN rows in unified_trades nor resets the kill
+  // switch's memory of peak equity back to the initial balance.
+  async function reconcileState(): Promise<void> {
+    const { data: hb } = await supabase
+      .from('bot_heartbeats')
+      .select('metadata')
+      .eq('bot_name', BOT)
+      .not('metadata', 'is', null)
+      .order('timestamp', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    const persisted = (hb?.metadata ?? null) as {
+      equity?: number; peak_equity?: number;
+      graduation_start_ms?: number; rebalance_count?: number; max_dd?: number;
+    } | null;
+
+    // Graduation progress. Heartbeats written before these fields existed
+    // fall back to the first metadata heartbeat as start, with one daily
+    // rebalance assumed per elapsed day.
+    if (persisted?.graduation_start_ms !== undefined) {
+      graduationStartMs = persisted.graduation_start_ms;
+      rebalanceCount = persisted.rebalance_count ?? 0;
+      maxObservedDD = persisted.max_dd ?? 0;
+    } else if (persisted) {
+      const { data: first } = await supabase
+        .from('bot_heartbeats')
+        .select('timestamp')
+        .eq('bot_name', BOT)
+        .not('metadata', 'is', null)
+        .order('timestamp', { ascending: true })
+        .limit(1)
+        .maybeSingle();
+      if (first?.timestamp) {
+        graduationStartMs = new Date(first.timestamp as string).getTime();
+        rebalanceCount = Math.floor((Date.now() - graduationStartMs) / 86_400_000);
+      }
+    }
+
+    const { data: openRows } = await supabase
+      .from('unified_trades')
+      .select('id, symbol, entry_price, opened_at, signal_metadata')
+      .eq('bot_name', BOT)
+      .eq('status', 'OPEN');
+
+    const holdings = (openRows ?? []).flatMap((r) => {
+      const w = Number((r.signal_metadata as { targetWeight?: number } | null)?.targetWeight);
+      if (!Number.isFinite(w) || w === 0) return [];
+      return [{
+        symbol: r.symbol as string,
+        weight: w,
+        entryPrice: Number(r.entry_price),
+        tradeId: r.id as string,
+        openedAt: r.opened_at as string,
+      }];
+    });
+
+    if (persisted?.equity === undefined && holdings.length === 0) {
+      console.log('[reconcile] no persisted state found — starting fresh.');
+      return;
+    }
+
+    const equity = persisted?.equity ?? initialBalance;
+    portfolio.restoreState(equity, holdings);
+    peakEquity = Math.max(persisted?.peak_equity ?? equity, equity);
+    console.log(
+      `[reconcile] restored equity=$${equity.toFixed(2)} peak=$${peakEquity.toFixed(2)} ` +
+      `holdings=${holdings.map((h) => `${h.symbol}:${h.weight.toFixed(2)}`).join(' ') || 'none'}`,
+    );
+  }
 
   const poller = new CommandPoller(supabase, BOT, async (cmd) => {
     if (cmd === 'PAUSE') { paused = true; heartbeat.setPaused(true); }
@@ -106,7 +213,8 @@ async function main(): Promise<void> {
 
       const decisions = [];
       let nActive = 0;
-      for (const symbol of symbols) {
+      for (const [idx, symbol] of symbols.entries()) {
+        if (idx > 0) await sleep(REQUEST_GAP_MS);
         const candles = await getDailyCloses(symbol, HISTORY_DAYS);
         const closes = candles.map((c) => c.close);
         const minNeeded = Math.max(...DEPLOYED_PARAMS.lookbacks, DEPLOYED_PARAMS.volWin) + 1;
@@ -149,32 +257,59 @@ async function main(): Promise<void> {
         auditor.log({ symbol, stage: 'REBALANCED', outcome: 'PASS', metadata: { from: current, to: target, price } });
       }
 
+      // Only the first cycle after the daily close (00:20 UTC) is a rebalance;
+      // the other hourly cycles just mark-to-market.
+      if (new Date().getUTCHours() === 0) rebalanceCount++;
       console.log(
         `[cycle] equity=${portfolio.getEquity().toFixed(2)} dd=${(dd * 100).toFixed(1)}% ` +
         `weights=${symbols.map((s) => `${s}:${portfolio.getWeight(s).toFixed(2)}`).join(' ')}`,
       );
+      logGraduationProgress(dd);
     } catch (err) {
       console.error('[cycle] error:', (err as Error).message);
       await telegram.send(`⚠️ Cycle error: ${(err as Error).message}`);
     } finally {
-      await heartbeat.send(Date.now() - t0, portfolio.openPositionCount());
+      // equity/peak_equity ride along so reconcileState can restore
+      // them after a restart
+      await heartbeat.send(Date.now() - t0, portfolio.openPositionCount(), {
+        equity: +portfolio.getEquity().toFixed(2),
+        peak_equity: +peakEquity.toFixed(2),
+        graduation_start_ms: graduationStartMs,
+        rebalance_count: rebalanceCount,
+        max_dd: +maxObservedDD.toFixed(4),
+      });
     }
   }
 
   async function fetchPrices(syms: string[]): Promise<Map<string, number>> {
     const out = new Map<string, number>();
-    for (const s of syms) out.set(s, await getLastPrice(s));
+    for (const [idx, s] of syms.entries()) {
+      if (idx > 0) await sleep(REQUEST_GAP_MS);
+      out.set(s, await getLastPrice(s));
+    }
     return out;
   }
 
-  // Run once at startup, then schedule daily at 00:10 UTC.
-  // Intermediate hourly cycles mark-to-market + check the kill switch
-  // (signals only change at the daily close; deadband keeps turnover low).
+  // Run once at startup, then hourly at minute :20 UTC — a cold minute,
+  // offset from the :00/:05/:10/:15 cron bursts of the other units that
+  // share this VPS's Bybit IP rate limit. Intermediate hourly cycles
+  // mark-to-market + check the kill switch (signals only change at the
+  // daily close; deadband keeps turnover low).
+  const msUntilNextCycle = (): number => {
+    const next = new Date();
+    next.setUTCMinutes(20, 0, 0);
+    if (next.getTime() <= Date.now()) next.setTime(next.getTime() + 60 * 60 * 1000);
+    return next.getTime() - Date.now();
+  };
+  const scheduleNextCycle = (): void => {
+    setTimeout(() => void cycle().finally(scheduleNextCycle), msUntilNextCycle());
+  };
+  await reconcileState();
   await telegram.send(
-    `🚀 Unit-04 TSMOM-VT online (paper). Symbols: ${symbols.join(', ')} | balance $${initialBalance}`,
+    `🚀 Unit-04 TSMOM-VT online (paper). Symbols: ${symbols.join(', ')} | equity $${portfolio.getEquity().toFixed(2)}`,
   );
   await cycle();
-  setInterval(() => void cycle(), 60 * 60 * 1000);
+  scheduleNextCycle();
 
   // ── Shutdown / safety nets ──────────────────────────────────
   const shutdown = async (signal: string): Promise<void> => {

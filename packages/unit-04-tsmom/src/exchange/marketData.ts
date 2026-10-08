@@ -5,6 +5,31 @@
 import axios from 'axios';
 
 const BASE = 'https://api.bybit.com';
+const MAX_RETRIES = 3;
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * GET with retry + exponential backoff (1s/2s/4s), same pattern as
+ * Unit-01's candleCollector. The Bybit per-IP rate limit is shared with
+ * the other units on the VPS, so transient "Too many visits" rejections
+ * are expected and must not abort the whole rebalance cycle.
+ */
+async function getJson<T extends { retCode: number; retMsg: string }>(
+  url: string,
+  label: string,
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const { data } = await axios.get<T>(url, { timeout: 15000 });
+      if (data.retCode !== 0) throw new Error(`${label}: ${data.retMsg}`);
+      return data;
+    } catch (err) {
+      if (attempt >= MAX_RETRIES) throw err;
+      await sleep(Math.pow(2, attempt - 1) * 1000);
+    }
+  }
+}
 
 export interface DailyCandle {
   ts: number;
@@ -40,8 +65,7 @@ interface TickerResponse {
  */
 export async function getDailyCloses(symbol: string, limit: number): Promise<DailyCandle[]> {
   const url = `${BASE}/v5/market/kline?category=linear&symbol=${symbol}&interval=D&limit=${Math.min(limit + 1, 1000)}`;
-  const { data } = await axios.get<KlineResponse>(url, { timeout: 15000 });
-  if (data.retCode !== 0) throw new Error(`Bybit kline ${symbol}: ${data.retMsg}`);
+  const data = await getJson<KlineResponse>(url, `Bybit kline ${symbol}`);
   const rows = data.result.list; // newest first
   const candles = rows.map((r) => ({
     ts: Number(r[0]),
@@ -57,8 +81,7 @@ export async function getDailyCloses(symbol: string, limit: number): Promise<Dai
 export async function getRecentFunding(symbol: string, days: number): Promise<number[]> {
   const limit = days * 3 + 2;
   const url = `${BASE}/v5/market/funding/history?category=linear&symbol=${symbol}&limit=${limit}`;
-  const { data } = await axios.get<FundingResponse>(url, { timeout: 15000 });
-  if (data.retCode !== 0) throw new Error(`Bybit funding ${symbol}: ${data.retMsg}`);
+  const data = await getJson<FundingResponse>(url, `Bybit funding ${symbol}`);
   const cutoff = Date.now() - days * 86400000;
   return data.result.list
     .filter((r) => Number(r.fundingRateTimestamp) >= cutoff)
@@ -68,8 +91,7 @@ export async function getRecentFunding(symbol: string, days: number): Promise<nu
 
 export async function getLastPrice(symbol: string): Promise<number> {
   const url = `${BASE}/v5/market/tickers?category=linear&symbol=${symbol}`;
-  const { data } = await axios.get<TickerResponse>(url, { timeout: 15000 });
-  if (data.retCode !== 0) throw new Error(`Bybit ticker ${symbol}: ${data.retMsg}`);
+  const data = await getJson<TickerResponse>(url, `Bybit ticker ${symbol}`);
   const p = Number(data.result.list[0]?.lastPrice);
   if (!(p > 0)) throw new Error(`Bybit ticker ${symbol}: bad price`);
   return p;
