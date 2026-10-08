@@ -81,12 +81,57 @@ GROUP BY stage, rejection_reason
 ORDER BY count DESC;
 
 -- 7. ICT: kill pipeline at which gate? (last 7 days)
+-- NOTE: Signal audit was not persisting before the RLS fix (Apr 20, 2026).
+-- This query is useful from that date forward once SIGNAL_AUDIT_ENABLED=true.
+-- Run this after 14+ days to see a meaningful funnel.
+-- If BIAS_CHECK shows >70% reject rate, the HTF bias engine may be
+-- systematically calling NO_TRADE in the current regime — consider
+-- accepting REDUCED bias confidence (0.5× position size) as a trade gate.
 SELECT
   stage,
   COUNT(*) AS total,
-  SUM(CASE WHEN outcome = 'REJECT' THEN 1 ELSE 0 END) AS rejections
+  SUM(CASE WHEN outcome = 'REJECT' THEN 1 ELSE 0 END) AS rejections,
+  ROUND(100.0 * SUM(CASE WHEN outcome = 'REJECT' THEN 1 ELSE 0 END)
+        / NULLIF(COUNT(*), 0), 1) AS reject_pct
 FROM signal_audit
 WHERE bot_name = 'ict'
   AND timestamp > NOW() - INTERVAL '7 days'
 GROUP BY stage
 ORDER BY total DESC;
+
+-- 8. ICT: bias direction breakdown — are all trades SHORT? (last 30 days)
+-- Hypothesis: if HTF bias is consistently SHORT in a bullish regime, both
+-- losses (Apr 13, Apr 15) follow directly. Compare bias direction vs BTC price.
+SELECT
+  (metadata->>'biasDirection') AS bias_direction,
+  (metadata->>'confidence')    AS confidence,
+  outcome,
+  COUNT(*)                     AS count,
+  MIN(timestamp)               AS first_seen,
+  MAX(timestamp)               AS last_seen
+FROM signal_audit
+WHERE bot_name = 'ict'
+  AND stage = 'BIAS_CHECK'
+  AND timestamp > NOW() - INTERVAL '30 days'
+GROUP BY bias_direction, confidence, outcome
+ORDER BY count DESC;
+
+-- 9. ICT: signal-to-trade conversion rate (last 30 days)
+-- Measures how many potential signals actually become executed trades.
+-- A very low conversion rate (< 5%) combined with a high BIAS_CHECK
+-- reject rate confirms that bias is the binding constraint.
+WITH funnel AS (
+  SELECT
+    stage,
+    SUM(CASE WHEN outcome = 'PASS' THEN 1 ELSE 0 END) AS passes
+  FROM signal_audit
+  WHERE bot_name = 'ict'
+    AND timestamp > NOW() - INTERVAL '30 days'
+  GROUP BY stage
+)
+SELECT
+  stage,
+  passes,
+  ROUND(100.0 * passes / NULLIF(MAX(passes) OVER (), 0), 1) AS pct_of_top
+FROM funnel
+ORDER BY passes DESC;
