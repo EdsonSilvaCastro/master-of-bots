@@ -99,6 +99,22 @@ no cambia el veredicto: el resultado es negativo, no una ausencia por omisión.
   inalcanzable por construcción. Esto no modifica el criterio (regla de oro); queda anotado
   para interpretar el veredicto de 2027-08-03.
 
+### 2026-12-10 — Ejecución del veredicto del Criterio 3 (onchain)
+El apagado decidido el 2026-10-08 no se ejecutó hasta hoy. Entre tanto onchain siguió
+operando: noviembre −$1,441 (PF 0.05); total desde 2026-08-03 −$2,449 (49 trades).
+Hoy: `nerv-onchain` detenido y deshabilitado, posición SOL LONG cerrada como MANUAL
+(−$289.37), `onchain` retirado del job de reconciliación.
+
+### 2026-12-10 — Lectura provisional de los Criterios 1 y 2 (sin decisión)
+- Criterio 1: backtest sobre 08-03→12-10 = +17.86% vs paper +17.9% (curvas semanales
+  prácticamente idénticas).
+- Criterio 2: B&H BTC −25.8% en la ventana (MaxDD 50.3%); tsmom +17.9%, MaxDD 11.2%
+  (≤ 0.6 × 50.3% = 30.2%). Ambas condiciones se cumplen hoy. Son 129 días de 365 y
+  dos regímenes (rally y caída); no es veredicto.
+- Los criterios de graduación propios del bot (90 días, 20 rebalanceos, DD ≤ 35%) se
+  cumplen desde que se desplegó hoy el fix del contador. Según la tabla de veredictos
+  aplican *además* de este documento, no en su lugar: no adelantan la graduación.
+
 ## Checkpoints intermedios (solo lectura, sin decisiones)
 
 2026-11-03, 2027-02-03, 2027-05-03: actualizar `PERFORMANCE_REPORT.md` con los mismos

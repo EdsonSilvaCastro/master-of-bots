@@ -14,7 +14,7 @@
 import fs from 'fs';
 
 const ENV_PATH = process.env.NERV_ENV_PATH ?? '/opt/nerv-trading/packages/unit-02-onchain/.env';
-const ACTIVE_BOTS = ['onchain', 'tsmom']; // fvg/ict disabled 2026-08-03 (consolidation)
+const ACTIVE_BOTS = ['tsmom']; // fvg/ict disabled 2026-08-03 (consolidation); onchain disabled 2026-12-10 (Criterio 3)
 const HEARTBEAT_STALE_MS = 2 * 60 * 60 * 1000;
 
 function parseEnv(path) {
