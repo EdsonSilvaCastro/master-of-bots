@@ -9,7 +9,7 @@
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/strategy/tsmom.test.ts"
+    "test": "tsx --test src/strategy/tsmom.test.ts src/execution/paperPortfolio.test.ts"
   },
   "dependencies": {
     "@nerv/shared": "*",

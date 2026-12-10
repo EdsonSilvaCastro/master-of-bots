@@ -115,6 +115,14 @@ Hoy: `nerv-onchain` detenido y deshabilitado, posición SOL LONG cerrada como MA
   cumplen desde que se desplegó hoy el fix del contador. Según la tabla de veredictos
   aplican *además* de este documento, no en su lugar: no adelantan la graduación.
 
+### 2026-12-10 — Corrección de medición en el paper de tsmom (no cambia la estrategia)
+Desde el 2026-12-10 ~23:45 UTC el paper (1) cobra/abona funding en cada liquidación
+(00/08/16 UTC) con el mismo signo que `research/backtest.mjs`, que ya lo modelaba, y
+(2) restaura tras un reinicio el peso real de cada posición (persistido en el heartbeat)
+en vez del peso de apertura; esto último causó 7 rebalanceos fantasma desde agosto.
+Parámetros y lógica de señales sin cambios. Para el Criterio 1, la curva paper anterior
+a esta fecha no incluye funding; la comparación con el backtest debe tenerlo en cuenta.
+
 ## Checkpoints intermedios (solo lectura, sin decisiones)
 
 2026-11-03, 2027-02-03, 2027-05-03: actualizar `PERFORMANCE_REPORT.md` con los mismos

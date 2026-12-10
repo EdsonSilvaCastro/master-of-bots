@@ -20,7 +20,7 @@ import {
 import {
   DEPLOYED_PARAMS, assetDecision, portfolioWeights, rebalanceDelta,
 } from './strategy/tsmom.js';
-import { getDailyCloses, getRecentFunding, getLastPrice } from './exchange/marketData.js';
+import { getDailyCloses, getRecentFunding, getFundingSettlements, getLastPrice } from './exchange/marketData.js';
 import { PaperPortfolio } from './execution/paperPortfolio.js';
 
 const TsmomEnvSchema = z.object({
@@ -118,6 +118,8 @@ async function main(): Promise<void> {
     const persisted = (hb?.metadata ?? null) as {
       equity?: number; peak_equity?: number;
       graduation_start_ms?: number; rebalance_count?: number; max_dd?: number;
+      weights?: Record<string, number>;
+      funding_cursor?: Record<string, number>; funding_pnl?: number;
     } | null;
 
     // Graduation progress. Heartbeats written before these fields existed
@@ -148,8 +150,15 @@ async function main(): Promise<void> {
       .eq('bot_name', BOT)
       .eq('status', 'OPEN');
 
+    // The OPEN row says a position exists; its weight comes from the last
+    // heartbeat, because daily resizes are not written to unified_trades
+    // and targetWeight is only the weight at open. Older heartbeats
+    // without `weights` fall back to targetWeight.
     const holdings = (openRows ?? []).flatMap((r) => {
-      const w = Number((r.signal_metadata as { targetWeight?: number } | null)?.targetWeight);
+      const w = Number(
+        persisted?.weights?.[r.symbol as string]
+        ?? (r.signal_metadata as { targetWeight?: number } | null)?.targetWeight,
+      );
       if (!Number.isFinite(w) || w === 0) return [];
       return [{
         symbol: r.symbol as string,
@@ -167,6 +176,7 @@ async function main(): Promise<void> {
 
     const equity = persisted?.equity ?? initialBalance;
     portfolio.restoreState(equity, holdings);
+    portfolio.restoreFunding(persisted?.funding_cursor ?? {}, persisted?.funding_pnl ?? 0);
     peakEquity = Math.max(persisted?.peak_equity ?? equity, equity);
     console.log(
       `[reconcile] restored equity=$${equity.toFixed(2)} peak=$${peakEquity.toFixed(2)} ` +
@@ -193,6 +203,13 @@ async function main(): Promise<void> {
     try {
       const prices = await fetchPrices(symbols);
       portfolio.markToMarket(prices);
+
+      // Funding settled since the last cycle, charged on the weights held
+      // through it (before any rebalance) — the backtest models it too.
+      for (const symbol of symbols) {
+        await sleep(REQUEST_GAP_MS);
+        portfolio.accrueFunding(symbol, await getFundingSettlements(symbol), Date.now());
+      }
 
       // Kill switch: portfolio drawdown from peak
       const equity = portfolio.getEquity();
@@ -277,6 +294,9 @@ async function main(): Promise<void> {
         graduation_start_ms: graduationStartMs,
         rebalance_count: rebalanceCount,
         max_dd: +maxObservedDD.toFixed(4),
+        weights: portfolio.getWeights(),
+        funding_cursor: portfolio.getFundingCursor(),
+        funding_pnl: +portfolio.getFundingPnl().toFixed(2),
       });
     }
   }

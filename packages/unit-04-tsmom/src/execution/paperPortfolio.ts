@@ -18,10 +18,19 @@ interface Holding {
   openedAt: string;
 }
 
+export interface FundingSettlement {
+  ts: number;   // settlement time, ms
+  rate: number; // per-settlement rate; longs pay when positive
+}
+
 export class PaperPortfolio {
   private equity: number;
   private holdings = new Map<string, Holding>();
   private lastPrices = new Map<string, number>();
+  // Last funding settlement already applied, per symbol. Persisted in the
+  // heartbeat so a restart never charges the same settlement twice.
+  private fundingCursor = new Map<string, number>();
+  private fundingPnl = 0;
 
   constructor(
     initialBalance: number,
@@ -57,8 +66,57 @@ export class PaperPortfolio {
     }
   }
 
+  /** Restore the funding cursor and cumulative funding PnL persisted before a restart. */
+  restoreFunding(cursor: Record<string, number>, fundingPnl: number): void {
+    for (const [s, ts] of Object.entries(cursor)) this.fundingCursor.set(s, ts);
+    this.fundingPnl = fundingPnl;
+  }
+
   getWeight(symbol: string): number {
     return this.holdings.get(symbol)?.weight ?? 0;
+  }
+
+  /** Current signed weights, for persistence (resizes are not in unified_trades). */
+  getWeights(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const [s, h] of this.holdings) if (h.weight !== 0) out[s] = h.weight;
+    return out;
+  }
+
+  getFundingCursor(): Record<string, number> {
+    return Object.fromEntries(this.fundingCursor);
+  }
+
+  getFundingPnl(): number {
+    return this.fundingPnl;
+  }
+
+  /**
+   * Apply funding settlements newer than the symbol's cursor at the
+   * current weight, same sign convention as research/backtest.mjs
+   * (equity *= 1 - w * rate). Call BEFORE rebalancing, so a settlement
+   * is charged on the position that was actually held through it.
+   * With no cursor yet (first run) nothing is backfilled: the cursor
+   * starts at `nowMs`.
+   */
+  accrueFunding(symbol: string, settlements: FundingSettlement[], nowMs: number): void {
+    const cursor = this.fundingCursor.get(symbol);
+    if (cursor === undefined) {
+      this.fundingCursor.set(symbol, nowMs);
+      return;
+    }
+    const w = this.getWeight(symbol);
+    let latest = cursor;
+    for (const { ts, rate } of [...settlements].sort((a, b) => a.ts - b.ts)) {
+      if (ts <= cursor || ts > nowMs) continue;
+      if (w !== 0) {
+        const before = this.equity;
+        this.equity *= 1 - w * rate;
+        this.fundingPnl += this.equity - before;
+      }
+      latest = ts;
+    }
+    this.fundingCursor.set(symbol, latest);
   }
 
   openPositionCount(): number {

@@ -89,6 +89,18 @@ export async function getRecentFunding(symbol: string, days: number): Promise<nu
     .map((r) => Number(r.fundingRate));
 }
 
+/**
+ * Most recent funding settlements with their timestamps (up to 200,
+ * ~66 days at 3/day) — enough to cover any restart gap.
+ */
+export async function getFundingSettlements(symbol: string): Promise<Array<{ ts: number; rate: number }>> {
+  const url = `${BASE}/v5/market/funding/history?category=linear&symbol=${symbol}&limit=200`;
+  const data = await getJson<FundingResponse>(url, `Bybit funding ${symbol}`);
+  return data.result.list
+    .map((r) => ({ ts: Number(r.fundingRateTimestamp), rate: Number(r.fundingRate) }))
+    .sort((a, b) => a.ts - b.ts);
+}
+
 export async function getLastPrice(symbol: string): Promise<number> {
   const url = `${BASE}/v5/market/tickers?category=linear&symbol=${symbol}`;
   const data = await getJson<TickerResponse>(url, `Bybit ticker ${symbol}`);
