@@ -22,6 +22,8 @@ import {
 } from './strategy/tsmom.js';
 import { getDailyCloses, getRecentFunding, getFundingSettlements, getLastPrice } from './exchange/marketData.js';
 import { PaperPortfolio } from './execution/paperPortfolio.js';
+import { KillSwitch } from './risk/killSwitch.js';
+import type { KillSwitchState } from './risk/killSwitch.js';
 
 const TsmomEnvSchema = z.object({
   SUPABASE_URL: z.string().url(),
@@ -69,32 +71,34 @@ async function main(): Promise<void> {
   const maxDrawdown = Number(env.TSMOM_MAX_DRAWDOWN);
   const portfolio = new PaperPortfolio(initialBalance, tradeLogger, telegram);
 
+  // `paused` is the manual PAUSE/FLATTEN flag; a kill-switch halt is separate
+  // and ends by itself at the next daily close.
   let paused = false;
-  let killed = false;
-  let peakEquity = initialBalance;
+  const killSwitch = new KillSwitch(maxDrawdown, initialBalance);
 
   // ── Live-graduation tracker ──────────────────────────────────
   // Criteria before enabling live execution (see research/EDGE.md §7):
   //   1. Paper running ≥ 90 days
   //   2. ≥ 20 daily rebalance events
   //   3. Paper MaxDD ≤ 35%
-  //   4. No kill-switch triggers
-  // graduationStartMs / rebalanceCount / maxObservedDD are persisted in the
-  // heartbeat metadata and restored by reconcileState, so restarts don't reset them.
+  //   4. No kill-switch triggers, ever (kept strict on 2026-12-23,
+  //      see DECISION-CRITERIA.md)
+  // All of it is persisted in the heartbeat metadata and restored by
+  // reconcileState, so restarts don't reset it.
   let graduationStartMs = Date.now();
   let rebalanceCount = 0;
-  let maxObservedDD = 0;
 
-  function logGraduationProgress(dd: number): void {
-    maxObservedDD = Math.max(maxObservedDD, dd);
+  function logGraduationProgress(): void {
+    const maxObservedDD = killSwitch.getMaxDD();
+    const triggers = killSwitch.getCount();
     const daysPaper = (Date.now() - graduationStartMs) / 86_400_000;
     const checks = {
       days: `${daysPaper.toFixed(1)}/90`,
       rebalances: `${rebalanceCount}/20`,
       maxDD: `${(maxObservedDD * 100).toFixed(1)}% (limit 35%)`,
-      killSwitch: killed ? 'TRIPPED ✗' : 'clean ✓',
+      killSwitch: triggers > 0 ? `${triggers} trigger(s) ✗` : 'clean ✓',
     };
-    const met = daysPaper >= 90 && rebalanceCount >= 20 && maxObservedDD <= 0.35 && !killed;
+    const met = daysPaper >= 90 && rebalanceCount >= 20 && maxObservedDD <= 0.35 && triggers === 0;
     console.log(
       `[graduation] ${met ? '✅ CRITERIA MET' : '⏳ in progress'} | ` +
       Object.entries(checks).map(([k, v]) => `${k}=${v}`).join(' | '),
@@ -126,11 +130,11 @@ async function main(): Promise<void> {
     }
 
     const persisted = (hb?.metadata ?? null) as {
-      equity?: number; peak_equity?: number;
-      graduation_start_ms?: number; rebalance_count?: number; max_dd?: number;
+      equity?: number;
+      graduation_start_ms?: number; rebalance_count?: number;
       weights?: Record<string, number>;
       funding_cursor?: Record<string, number>; funding_pnl?: number;
-    } | null;
+    } & Partial<KillSwitchState> | null;
 
     // Graduation progress. Heartbeats written before these fields existed
     // fall back to the first metadata heartbeat as start, with one daily
@@ -138,7 +142,6 @@ async function main(): Promise<void> {
     if (persisted?.graduation_start_ms !== undefined) {
       graduationStartMs = persisted.graduation_start_ms;
       rebalanceCount = persisted.rebalance_count ?? 0;
-      maxObservedDD = persisted.max_dd ?? 0;
     } else if (persisted) {
       const { data: first } = await supabase
         .from('bot_heartbeats')
@@ -187,22 +190,21 @@ async function main(): Promise<void> {
     const equity = persisted?.equity ?? initialBalance;
     portfolio.restoreState(equity, holdings);
     portfolio.restoreFunding(persisted?.funding_cursor ?? {}, persisted?.funding_pnl ?? 0);
-    peakEquity = Math.max(persisted?.peak_equity ?? equity, equity);
+    killSwitch.restore(persisted ?? {}, equity);
     console.log(
-      `[reconcile] restored equity=$${equity.toFixed(2)} peak=$${peakEquity.toFixed(2)} ` +
+      `[reconcile] restored equity=$${equity.toFixed(2)} peak=$${killSwitch.getPeak().toFixed(2)} ` +
       `holdings=${holdings.map((h) => `${h.symbol}:${h.weight.toFixed(2)}`).join(' ') || 'none'}`,
     );
   }
 
-  // equity/peak_equity/status ride along so reconcileState can restore
+  // equity, kill-switch state and status ride along so reconcileState can restore
   // them after a restart
   async function sendHeartbeat(cycleDurationMs: number): Promise<void> {
     await heartbeat.send(cycleDurationMs, portfolio.openPositionCount(), {
       equity: +portfolio.getEquity().toFixed(2),
-      peak_equity: +peakEquity.toFixed(2),
+      ...killSwitch.getState(),
       graduation_start_ms: graduationStartMs,
       rebalance_count: rebalanceCount,
-      max_dd: +maxObservedDD.toFixed(4),
       weights: portfolio.getWeights(),
       funding_cursor: portfolio.getFundingCursor(),
       funding_pnl: +portfolio.getFundingPnl().toFixed(2),
@@ -238,19 +240,28 @@ async function main(): Promise<void> {
         portfolio.accrueFunding(symbol, await getFundingSettlements(symbol), Date.now());
       }
 
-      // Kill switch: portfolio drawdown from peak
+      // Kill switch: flatten, sit out until the next daily close, resume
       const equity = portfolio.getEquity();
-      peakEquity = Math.max(peakEquity, equity);
-      const dd = 1 - equity / peakEquity;
-      if (!killed && dd >= maxDrawdown) {
-        killed = true;
+      const ks = killSwitch.update(equity, Date.now());
+      const dd = killSwitch.drawdown(equity);
+      if (ks === 'TRIGGERED') {
         await portfolio.flattenAll(prices);
-        paused = true;
-        heartbeat.setPaused(true);
         await telegram.send(
-          `🛑 KILL SWITCH: drawdown ${(dd * 100).toFixed(1)}% ≥ ${(maxDrawdown * 100).toFixed(0)}%. Flattened & paused.`,
+          `🛑 KILL SWITCH #${killSwitch.getCount()}: drawdown ${(dd * 100).toFixed(1)}% ≥ ${(maxDrawdown * 100).toFixed(0)}%. ` +
+          'Flattened; resumes automatically after the next daily close (00:20 UTC).',
         );
         return;
+      }
+      if (ks === 'HALTED') {
+        // Retry in case the flatten was interrupted
+        if (portfolio.openPositionCount() > 0) await portfolio.flattenAll(prices);
+        return;
+      }
+      if (ks === 'RESUMED') {
+        await telegram.send(
+          `▶️ Kill switch halt over — peak restarted at $${equity.toFixed(2)}.` +
+          (paused ? ' Bot is still PAUSED; send RESUME to trade.' : ' Trading again.'),
+        );
       }
 
       if (paused) return;
@@ -308,7 +319,7 @@ async function main(): Promise<void> {
         `[cycle] equity=${portfolio.getEquity().toFixed(2)} dd=${(dd * 100).toFixed(1)}% ` +
         `weights=${symbols.map((s) => `${s}:${portfolio.getWeight(s).toFixed(2)}`).join(' ')}`,
       );
-      logGraduationProgress(dd);
+      logGraduationProgress();
     } catch (err) {
       console.error('[cycle] error:', (err as Error).message);
       await telegram.send(`⚠️ Cycle error: ${(err as Error).message}`);

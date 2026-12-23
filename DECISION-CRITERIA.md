@@ -123,6 +123,23 @@ en vez del peso de apertura; esto último causó 7 rebalanceos fantasma desde ag
 Parámetros y lógica de señales sin cambios. Para el Criterio 1, la curva paper anterior
 a esta fecha no incluye funding; la comparación con el backtest debe tenerlo en cuenta.
 
+### 2026-12-23 — Regla del kill switch (decidida antes de cualquier disparo)
+Ni los criterios ni `backtest.mjs` contemplaban qué pasa si salta el kill switch del bot
+(15% desde el pico). `research/kill-switch-bt.mjs` muestra que es muy probable: partiendo
+del drawdown de hoy (9.3%), se alcanza en el 84% de las ventanas históricas de 222 días
+desde 2020 y en el 100% desde 2024 (ventanas solapadas, pocos periodos independientes).
+
+- El límite sigue en 15%. Al saltar, el bot cierra todo, espera en efectivo al siguiente
+  cierre diario UTC y reanuda solo, con el pico del kill switch reiniciado.
+- Criterio 1: la comparación usa `backtest.mjs forward`, que aplica la misma regla. El
+  margen de ±8 pp no cambia. Se reporta también la versión sin kill switch.
+- Criterio 2: el MaxDD se mide desde el pico histórico, no desde el reiniciado.
+- Graduación: **se mantiene estricta**. Un solo disparo impide pasar a live, aunque pasen
+  los demás criterios. Se acepta que eso es lo más probable.
+- Con reanudación automática el kill switch no limita la pérdida total (MaxDD simulado
+  32.3%, igual que sin él). El límite para capital real queda por decidir.
+- Cada disparo se anota en este registro.
+
 ## Checkpoints intermedios (solo lectura, sin decisiones)
 
 2026-11-03, 2027-02-03, 2027-05-03: actualizar `PERFORMANCE_REPORT.md` con los mismos

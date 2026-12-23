@@ -100,6 +100,6 @@ Pinned deployed params: `DEPLOYED_PARAMS` in `packages/unit-04-tsmom/src/strateg
 ## 7. Operations
 
 - Run: `npm run build:tsmom && node packages/unit-04-tsmom/dist/index.js` (paper-only; refuses to start with `PAPER_TRADING=false` — live execution is deliberately unimplemented until the paper forward-test validates the backtest)
-- Env: same base vars as other units (`SUPABASE_URL/KEY`, `TELEGRAM_*`), plus optional `TSMOM_SYMBOLS`, `PAPER_BALANCE`, `TSMOM_MAX_DRAWDOWN` (default 15% kill switch → flatten + pause)
+- Env: same base vars as other units (`SUPABASE_URL/KEY`, `TELEGRAM_*`), plus optional `TSMOM_SYMBOLS`, `PAPER_BALANCE`, `TSMOM_MAX_DRAWDOWN` (default 15% kill switch → flatten, resume automatically after the next daily close; see `DECISION-CRITERIA.md`, 2026-12-23)
 - Commands: `PAUSE`/`RESUME`/`FLATTEN` via `bot_commands` (shared CommandPoller)
 - **Before first run**: apply `migrations/003_tsmom_botname.sql` in Supabase (extends the `signal_audit` CHECK constraint to `'tsmom'`; without it audit events are silently dropped — trades and heartbeats unaffected)

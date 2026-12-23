@@ -20,6 +20,8 @@
 // Usage:
 //   node research/backtest.mjs grid    # in-sample grid search
 //   node research/backtest.mjs report  # final IS+OOS comparison
+//   node research/backtest.mjs forward [start] [end]  # Criterio 1 window,
+//                    deployed params, with and without the kill switch
 // ============================================================
 
 import { readFileSync } from 'node:fs';
@@ -32,6 +34,7 @@ const DATA = path.join(__dirname, 'data');
 const COST_PER_SIDE = 0.00075; // 0.055% taker + 0.02% slippage
 const OOS_START = Date.UTC(2024, 0, 1);
 const DAY = 86400000;
+const HOUR = 3600000;
 
 // ── Data loading ─────────────────────────────────────────────
 
@@ -222,13 +225,18 @@ function dailyLogRets(closes) {
   return out;
 }
 
+// Kill switch (optional, params.killDD): same rule as unit-04's
+// killSwitch.ts — checked hourly, flatten at the limit, cash until the
+// next daily close, then resume with the peak restarted. Needs `hourly`
+// candles on each asset. Without killDD the results are unchanged.
 function backtestTSMOM(assets, params, { startTs = 0, endTs = Infinity } = {}) {
   const {
     lookbacks, targetVol, maxAssetLev, fundThresh, fundDays, deadband, volWin,
+    killDD = null,
   } = params;
 
   // Index candles & funding by UTC day for each asset
-  const prepped = assets.map(({ name, candles, funding }) => {
+  const prepped = assets.map(({ name, candles, funding, hourly }) => {
     const byDay = new Map();
     candles.forEach((c, i) => byDay.set(Math.floor(c.ts / DAY), i));
     const fundByDay = new Map(); // sum of funding rates settled that day
@@ -236,7 +244,13 @@ function backtestTSMOM(assets, params, { startTs = 0, endTs = Infinity } = {}) {
       const d = Math.floor(f.ts / DAY);
       fundByDay.set(d, (fundByDay.get(d) ?? 0) + f.rate);
     }
-    return { name, candles, byDay, fundByDay, logRets: dailyLogRets(candles.map((c) => c.close)) };
+    let hourClose = null, fundByHour = null;
+    if (killDD !== null) {
+      if (!hourly) throw new Error(`killDD needs hourly candles (${name})`);
+      hourClose = new Map(hourly.map((c) => [Math.floor(c.ts / HOUR), c.close]));
+      fundByHour = new Map(funding.map((f) => [Math.floor(f.ts / HOUR), f.rate]));
+    }
+    return { hourClose, fundByHour, name, candles, byDay, fundByDay, logRets: dailyLogRets(candles.map((c) => c.close)) };
   });
 
   // Master calendar = union of days
@@ -246,6 +260,8 @@ function backtestTSMOM(assets, params, { startTs = 0, endTs = Infinity } = {}) {
     .filter((d) => d * DAY >= startTs && d * DAY <= endTs);
 
   let equity = 1;
+  let killPeak = 1;
+  const kills = [];
   const weights = new Map(prepped.map((a) => [a.name, 0]));
   const daily = [];
   let turnover = 0;
@@ -318,6 +334,37 @@ function backtestTSMOM(assets, params, { startTs = 0, endTs = Infinity } = {}) {
     equity *= 1 - cost;
 
     // 3) apply return d -> dNext plus funding accrued on dNext
+    // 3a) kill switch: walk the day hour by hour
+    if (killDD !== null) {
+      const held = prepped.filter((a) => weights.get(a.name) !== 0 && a.byDay.has(d) && a.byDay.has(dNext));
+      const fundAcc = new Map(held.map((a) => [a.name, 0]));
+      let killed = false;
+      for (let h = dNext * 24; h < dNext * 24 + 24; h++) {
+        let pnl = 0;
+        for (const a of held) {
+          const w = weights.get(a.name);
+          fundAcc.set(a.name, fundAcc.get(a.name) + (a.fundByHour.get(h) ?? 0));
+          const c = a.hourClose.get(h);
+          if (c === undefined) throw new Error(`missing hourly candle ${a.name} ${new Date(h * HOUR).toISOString()}`);
+          pnl += w * (c / a.candles[a.byDay.get(d)].close - 1) - w * fundAcc.get(a.name);
+        }
+        const eq = equity * (1 + pnl);
+        killPeak = Math.max(killPeak, eq);
+        if (1 - eq / killPeak >= killDD) {
+          const gross = held.reduce((s, a) => s + Math.abs(weights.get(a.name)), 0);
+          equity = eq * (1 - gross * COST_PER_SIDE);
+          turnover += gross;
+          exposureSum += gross;
+          for (const a of prepped) weights.set(a.name, 0);
+          killPeak = equity;
+          kills.push(h * HOUR);
+          killed = true;
+          break;
+        }
+      }
+      if (killed) { daily.push({ ts: dNext * DAY, equity }); continue; }
+    }
+
     let dayPnl = 0, expo = 0;
     for (const a of prepped) {
       const w = weights.get(a.name);
@@ -336,6 +383,7 @@ function backtestTSMOM(assets, params, { startTs = 0, endTs = Infinity } = {}) {
 
   return {
     daily,
+    kills,
     trades: [],
     avgExposure: exposureSum / Math.max(days.length - 1, 1),
     annTurnover: turnover / ((days.length - 1) / 365),
@@ -459,11 +507,36 @@ function significance(daily1, daily2, label1, label2) {
   console.log(`  Sharpe difference: ${obs.toFixed(2)}, 95% block-bootstrap CI [${lo.toFixed(2)}, ${hi.toFixed(2)}]`);
 }
 
+// ── Forward test (Criterio 1) ────────────────────────────────
+
+const DEPLOYED = {
+  lookbacks: [30, 90], targetVol: 0.4, maxAssetLev: 1.5,
+  fundThresh: 0.0005, fundDays: 3, deadband: 0.05, volWin: 30,
+};
+
+function forward(start = '2026-08-03', end) {
+  const assets = loadAssets().map((a) => ({ ...a, hourly: load(`${a.name}USDT_60.json`) }));
+  // Skip the last cached day: its candle may still have been open when fetched
+  const lastFull = Math.min(...assets.map((a) => a.hourly.at(-1).ts)) - 23 * HOUR;
+  const range = { startTs: Date.parse(start), endTs: Math.min(end ? Date.parse(end) : Infinity, lastFull) };
+  for (const [label, killDD] of [['with 15% kill switch', 0.15], ['without kill switch', null]]) {
+    const r = backtestTSMOM(assets, { ...DEPLOYED, killDD }, range);
+    const m = metrics([{ ts: range.startTs, equity: 1 }, ...r.daily]);
+    console.log(
+      `${label.padEnd(22)} return ${m.totalRetPct.toFixed(2)}%  CAGR ${m.cagrPct.toFixed(1)}%  MaxDD ${m.maxDDPct.toFixed(1)}%  ` +
+      `(${start} → ${new Date(r.daily.at(-1).ts).toISOString().slice(0, 10)})  triggers ${r.kills.length} ` +
+      r.kills.map((t) => new Date(t).toISOString().slice(0, 10)).join(' '),
+    );
+  }
+}
+
 // ── Main ─────────────────────────────────────────────────────
 
 const mode = process.argv[2] ?? 'report';
 if (mode === 'grid') {
   gridSearch();
+} else if (mode === 'forward') {
+  forward(process.argv[3], process.argv[4]);
 } else {
   // Frozen parameters — chosen on in-sample grid only (see EDGE.md).
   // Selection rule: highest IS Sharpe at targetVol=0.4 → lb=[30], ft=0.0005.
