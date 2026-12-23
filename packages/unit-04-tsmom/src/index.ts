@@ -107,14 +107,24 @@ async function main(): Promise<void> {
   // orphans OPEN rows in unified_trades nor resets the kill
   // switch's memory of peak equity back to the initial balance.
   async function reconcileState(): Promise<void> {
-    const { data: hb } = await supabase
+    const { data: hb, error: hbError } = await supabase
       .from('bot_heartbeats')
-      .select('metadata')
+      .select('status, metadata')
       .eq('bot_name', BOT)
       .not('metadata', 'is', null)
       .order('timestamp', { ascending: false })
       .limit(1)
       .maybeSingle();
+    // Without this read we cannot know whether the bot was paused; exit
+    // rather than resume trading (and reset equity) on a failed query.
+    if (hbError) throw new Error(`Cannot restore state: ${hbError.message}`);
+
+    if (hb?.status === 'PAUSED') {
+      paused = true;
+      heartbeat.setPaused(true);
+      console.log('[reconcile] restored PAUSED — no rebalancing until RESUME.');
+    }
+
     const persisted = (hb?.metadata ?? null) as {
       equity?: number; peak_equity?: number;
       graduation_start_ms?: number; rebalance_count?: number; max_dd?: number;
@@ -184,18 +194,35 @@ async function main(): Promise<void> {
     );
   }
 
+  // equity/peak_equity/status ride along so reconcileState can restore
+  // them after a restart
+  async function sendHeartbeat(cycleDurationMs: number): Promise<void> {
+    await heartbeat.send(cycleDurationMs, portfolio.openPositionCount(), {
+      equity: +portfolio.getEquity().toFixed(2),
+      peak_equity: +peakEquity.toFixed(2),
+      graduation_start_ms: graduationStartMs,
+      rebalance_count: rebalanceCount,
+      max_dd: +maxObservedDD.toFixed(4),
+      weights: portfolio.getWeights(),
+      funding_cursor: portfolio.getFundingCursor(),
+      funding_pnl: +portfolio.getFundingPnl().toFixed(2),
+    });
+  }
+
+  // Each command persists its result right away: waiting for the next
+  // hourly heartbeat would lose it if the process restarts before then.
   const poller = new CommandPoller(supabase, BOT, async (cmd) => {
-    if (cmd === 'PAUSE') { paused = true; heartbeat.setPaused(true); }
-    if (cmd === 'RESUME') { paused = false; heartbeat.setPaused(false); }
+    if (cmd === 'PAUSE') { paused = true; heartbeat.setPaused(true); await sendHeartbeat(0); }
+    if (cmd === 'RESUME') { paused = false; heartbeat.setPaused(false); await sendHeartbeat(0); }
     if (cmd === 'FLATTEN') {
       const prices = await fetchPrices(symbols);
       await portfolio.flattenAll(prices);
       paused = true;
       heartbeat.setPaused(true);
+      await sendHeartbeat(0);
       await telegram.send('⚠️ FLATTEN executed — all positions closed, bot paused.');
     }
   });
-  poller.start();
 
   // ── Rebalance cycle ─────────────────────────────────────────
   async function cycle(): Promise<void> {
@@ -286,18 +313,7 @@ async function main(): Promise<void> {
       console.error('[cycle] error:', (err as Error).message);
       await telegram.send(`⚠️ Cycle error: ${(err as Error).message}`);
     } finally {
-      // equity/peak_equity ride along so reconcileState can restore
-      // them after a restart
-      await heartbeat.send(Date.now() - t0, portfolio.openPositionCount(), {
-        equity: +portfolio.getEquity().toFixed(2),
-        peak_equity: +peakEquity.toFixed(2),
-        graduation_start_ms: graduationStartMs,
-        rebalance_count: rebalanceCount,
-        max_dd: +maxObservedDD.toFixed(4),
-        weights: portfolio.getWeights(),
-        funding_cursor: portfolio.getFundingCursor(),
-        funding_pnl: +portfolio.getFundingPnl().toFixed(2),
-      });
+      await sendHeartbeat(Date.now() - t0);
     }
   }
 
@@ -325,8 +341,11 @@ async function main(): Promise<void> {
     setTimeout(() => void cycle().finally(scheduleNextCycle), msUntilNextCycle());
   };
   await reconcileState();
+  // Only after reconcileState: a command handled earlier would persist
+  // the un-restored initial state.
+  poller.start();
   await telegram.send(
-    `🚀 Unit-04 TSMOM-VT online (paper). Symbols: ${symbols.join(', ')} | equity $${portfolio.getEquity().toFixed(2)}`,
+    `🚀 Unit-04 TSMOM-VT online (paper)${paused ? ' — ⏸ PAUSED, send RESUME to trade' : ''}. Symbols: ${symbols.join(', ')} | equity $${portfolio.getEquity().toFixed(2)}`,
   );
   await cycle();
   scheduleNextCycle();
